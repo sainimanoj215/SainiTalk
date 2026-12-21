@@ -1,0 +1,18 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    // media/<group>/<sender>/<message id>/<file>
+    match /media/{group}/{uid}/{message}/{file} {
+      function member() { return firestore.get(/databases/(default)/documents/members/$(request.auth.uid)).data; }
+      function inGroup() { return request.auth != null && member().status == 'approved' && group in member().groups; }
+      function used() { return firestore.get(/databases/(default)/documents/system/storage).data; }
+
+      allow get: if inGroup();
+      // Same numbers as functions/cleanup.js: 50 MB a file, and nothing that would pass 4.9 GB in total.
+      // Files are never replaced, listed or deleted from the app: only the server removes them.
+      allow create: if inGroup() && request.auth.uid == uid && resource == null
+        && request.resource.size <= 50 * 1000 * 1000
+        && used().bytes + request.resource.size <= 4900 * 1000 * 1000;
+    }
+  }
+}

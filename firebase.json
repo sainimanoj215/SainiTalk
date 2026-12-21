@@ -1,0 +1,24 @@
+{
+  "firestore": { "database": "(default)", "location": "us-central1", "rules": "firestore.rules", "indexes": "firestore.indexes.json" },
+  "storage": { "rules": "storage.rules" },
+  "functions": [{ "source": "functions", "codebase": "default", "ignore": ["node_modules", ".git", "*.log", "*.local", "test"] }],
+  "hosting": {
+    "public": "web/dist",
+    "ignore": ["**/.*"],
+    "headers": [
+      { "source": "**", "headers": [
+        { "key": "Cache-Control", "value": "no-cache" },
+        { "key": "X-Robots-Tag", "value": "noindex, nofollow" },
+        { "key": "X-Frame-Options", "value": "DENY" },
+        { "key": "X-Content-Type-Options", "value": "nosniff" },
+        { "key": "Referrer-Policy", "value": "same-origin" }
+      ] },
+      { "source": "/assets/**", "headers": [{ "key": "Cache-Control", "value": "public, max-age=31536000, immutable" }] }
+    ]
+  },
+  "emulators": {
+    "auth": { "port": 9098 }, "firestore": { "port": 8086 }, "storage": { "port": 9198 }, "functions": { "port": 5002 },
+    "hub": { "port": 4401 }, "logging": { "port": 4501 }, "eventarc": { "port": 9298 }, "tasks": { "port": 9497 },
+    "ui": { "enabled": false }, "singleProjectMode": true
+  }
+}

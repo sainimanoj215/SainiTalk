@@ -1,0 +1,92 @@
+rules_version = '2';
+// Only people an admin has approved get in, and only to the groups the admin gave them.
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+    function me() { return get(/databases/$(database)/documents/members/$(request.auth.uid)).data; }
+    function approved() { return signedIn() && me().status == 'approved'; }
+    function admin() { return approved() && me().role == 'admin'; }
+    function inGroup(g) { return approved() && g in me().groups; }
+    function changed() { return request.resource.data.diff(resource.data).affectedKeys(); }
+    function goodGroups(l) { return l is list && l.hasOnly(['kiyansh', 'kunal', 'samrat', 'gurvikaa', 'home']); }
+    function goodName(n) { return n is string && n.size() >= 1 && n.size() <= 40; }
+
+    match /members/{uid} {
+      allow get: if signedIn() && (request.auth.uid == uid || approved());
+      allow list: if approved();
+      // Signing up only asks to join.
+      allow create: if signedIn() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['name', 'status', 'role', 'groups', 'createdAt'])
+        && request.resource.data.status == 'waiting' && request.resource.data.role == 'member'
+        && request.resource.data.groups == [] && request.resource.data.createdAt == request.time
+        && goodName(request.resource.data.name);
+      allow update: if signedIn() && (
+        (request.auth.uid == uid && changed().hasOnly(['name']) && goodName(request.resource.data.name))
+        // Admins manage everyone. Of their own entry only the groups, so the last admin can't lock everybody out by accident.
+        || (request.auth.uid == uid && admin() && changed().hasOnly(['groups']) && goodGroups(request.resource.data.groups))
+        || (request.auth.uid != uid && admin() && changed().hasOnly(['status', 'role', 'groups', 'approvedAt'])
+          && request.resource.data.status in ['waiting', 'approved', 'blocked']
+          && request.resource.data.role in ['member', 'admin']
+          && goodGroups(request.resource.data.groups)));
+    }
+
+    // What only I (and the admin, to recognise who is asking) may see: e-mail, devices, muted groups, read marks.
+    match /private/{uid} {
+      allow get: if signedIn() && (request.auth.uid == uid || admin());
+      allow list: if admin();
+      allow create, update: if signedIn() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['email', 'tokens', 'muted', 'reads'])
+        && request.resource.data.email == request.auth.token.email
+        && request.resource.data.tokens is list && request.resource.data.tokens.size() <= 30
+        && request.resource.data.muted is list && request.resource.data.muted.size() <= 5
+        && request.resource.data.reads is map && request.resource.data.reads.size() <= 5;
+    }
+
+    // How full the storage is. Only the server writes it.
+    match /system/storage { allow get: if approved(); }
+
+    match /groups/{group}/messages/{id} {
+      allow read: if inGroup(group);
+      allow create: if inGroup(group) && goodNew(request.resource.data);
+      allow update: if inGroup(group) && request.resource.data.updatedAt == request.time && (star() || unstarAll() || remove());
+
+      function goodNew(d) {
+        return d.keys().hasOnly(['from', 'name', 'type', 'text', 'ts', 'updatedAt', 'starred', 'starredBy', 'deleted', 'hasMedia', 'media', 'reply'])
+          && d.from == request.auth.uid && d.name == me().name
+          && d.ts == request.time && d.updatedAt == request.time
+          && d.starred == false && d.starredBy == [] && d.deleted == false
+          && d.text is string && d.text.size() <= 4000
+          && d.type in ['text', 'image', 'video', 'voice', 'file']
+          && d.hasMedia == (d.type != 'text') && d.hasMedia == ('media' in d)
+          && (d.type != 'text' || d.text.size() > 0)
+          && (!('media' in d) || goodMedia(d.media))
+          && (!('reply' in d) || (d.reply.keys().hasOnly(['id', 'from', 'name', 'text']) && d.reply.text.size() <= 300));
+      }
+      function goodMedia(m) {
+        return m.keys().hasOnly(['url', 'thumb', 'name', 'size', 'mime', 'w', 'h', 'ms'])
+          && m.url.matches('https?://.+') && (m.thumb == '' || m.thumb.matches('https?://.+')) && m.name.size() <= 300;
+      }
+      // Add or remove my own star. `starred` is what the clean-up looks at: true while anyone's star is left.
+      function star() {
+        let was = resource.data.starredBy.toSet();
+        let now = request.resource.data.starredBy.toSet();
+        return changed().hasOnly(['starred', 'starredBy', 'updatedAt']) && !resource.data.deleted
+          && was.difference(now).union(now.difference(was)).hasOnly([request.auth.uid])
+          && request.resource.data.starredBy.size() == now.size()
+          && request.resource.data.starred == (now.size() > 0);
+      }
+      function unstarAll() {
+        return me().role == 'admin' && changed().hasOnly(['starred', 'starredBy', 'updatedAt'])
+          && request.resource.data.starred == false && request.resource.data.starredBy == [];
+      }
+      // Deleting my own message empties it; the server then removes its files.
+      function remove() {
+        return resource.data.from == request.auth.uid
+          && changed().hasOnly(['deleted', 'text', 'media', 'hasMedia', 'mediaGone', 'reply', 'starred', 'starredBy', 'updatedAt'])
+          && request.resource.data.deleted == true && request.resource.data.text == ''
+          && request.resource.data.hasMedia == false && !('media' in request.resource.data) && !('reply' in request.resource.data)
+          && request.resource.data.starred == false && request.resource.data.starredBy == [];
+      }
+    }
+  }
+}

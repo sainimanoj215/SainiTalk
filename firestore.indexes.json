@@ -1,0 +1,9 @@
+{
+  "indexes": [
+    { "collectionGroup": "messages", "queryScope": "COLLECTION_GROUP", "fields": [
+      { "fieldPath": "starred", "order": "ASCENDING" }, { "fieldPath": "ts", "order": "ASCENDING" } ] },
+    { "collectionGroup": "messages", "queryScope": "COLLECTION_GROUP", "fields": [
+      { "fieldPath": "hasMedia", "order": "ASCENDING" }, { "fieldPath": "starred", "order": "ASCENDING" }, { "fieldPath": "ts", "order": "ASCENDING" } ] }
+  ],
+  "fieldOverrides": []
+}
