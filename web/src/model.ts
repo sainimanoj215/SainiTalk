@@ -1,16 +1,6 @@
 import type { DocumentData, DocumentSnapshot } from "firebase/firestore";
 import { micros } from "./firebase";
 
-/** The five fixed groups. Their ids are also in firestore.rules and functions/index.js. */
-export const GROUPS = [
-  { id: "kiyansh", name: "Kiyansh", color: "#3b82f6" },
-  { id: "kunal", name: "Kunal", color: "#f97316" },
-  { id: "samrat", name: "Samrat", color: "#8b5cf6" },
-  { id: "gurvikaa", name: "Gurvikaa", color: "#ec4899" },
-  { id: "home", name: "Home", color: "#0e9f7e" },
-] as const;
-export const groupOf = (id: string) => GROUPS.find((g) => g.id === id);
-
 /** Same numbers as the server (functions/cleanup.js, storage.rules). */
 export const KEEP_DAYS = 30, MAX_FILE = 50e6, STORAGE_FREE = 5e9, STORAGE_MAX = 4.8e9;
 
@@ -19,8 +9,9 @@ export interface Member {
 }
 export function toMember(s: DocumentSnapshot<DocumentData>): Member {
   const d = s.data({ serverTimestamps: "estimate" })!;
-  return { id: s.id, name: d.name, status: d.status, role: d.role, // Only known ones: the first admin's entry is typed by hand in the console.
-    groups: GROUPS.filter((g) => Array.isArray(d.groups) && d.groups.includes(g.id)).map((g) => g.id), approvedAt: d.approvedAt ? micros(d.approvedAt) : 0 };
+  return { id: s.id, name: d.name, status: d.status, role: d.role,
+    // May name groups that are gone, or mistyped: the first admin's entry is typed by hand in the console. Compare with groupList.
+    groups: Array.isArray(d.groups) ? d.groups.filter((g) => typeof g === "string") : [], approvedAt: d.approvedAt ? micros(d.approvedAt) : 0 };
 }
 
 export type MsgType = "text" | "image" | "video" | "voice" | "file";

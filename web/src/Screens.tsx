@@ -1,17 +1,19 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { mdiAccountGroup, mdiArrowLeft, mdiLogout, mdiStar } from "@mdi/js";
+import { mdiAccountGroup, mdiArrowLeft, mdiDelete, mdiLogout, mdiPencil, mdiStar } from "@mdi/js";
 import { collection, getDoc, getDocs, onSnapshot, query, serverTimestamp, updateDoc, where } from "firebase/firestore";
 import { kvGet, kvPut } from "./db";
 import { emulator, fs, memberRef, uid, usageRef } from "./firebase";
 import { loadStars, onChange, starred } from "./messageStore";
-import { GROUPS, groupOf, KEEP_DAYS, preview, STORAGE_FREE, STORAGE_MAX, toMember, type Member, type Message } from "./model";
+import { badName, createGroup, deleteGroup, groupList, groupOf, renameGroup, setGroupPicture } from "./groups";
+import { KEEP_DAYS, preview, STORAGE_FREE, STORAGE_MAX, toMember, type Member, type Message } from "./model";
 import { back, go, openChat } from "./nav";
+import { onlyPicture, pictures, setMyPicture } from "./pictures";
 import { pushAnswered, pushOn, pushProblem, startPush, stopPush } from "./push";
 import { me, mine, mute, signOut, unsent } from "./session";
 import { say, useStore } from "./store";
 import { applyTheme, theme, THEMES } from "./theme";
 import { listTime } from "./time";
-import { Avatar, colorOf, Dialog, GroupAvatar, Icon, IconButton, Spinner } from "./ui";
+import { Avatar, Dialog, GroupAvatar, Icon, IconButton, PictureButton, Spinner } from "./ui";
 
 const Page = ({ title, children, className = "list" }: { title: string; children: ReactNode; className?: string }) => (
   <section className={"pane " + className}><header className="bar page"><IconButton icon={mdiArrowLeft} label="Back" onClick={back} /><h1>{title}</h1></header><div className="scroll">{children}</div></section>
@@ -51,7 +53,7 @@ export function Settings() {
   const gb = (used?.bytes ?? 0) / 1e9;
   return (
     <Page title="Settings">
-      <div className="info-top"><Avatar name={m.name} size={84} color={colorOf(m.id)} /></div>
+      <div className="info-top"><PictureButton has={!!onlyPicture(useStore(pictures)[m.id])} save={setMyPicture} label="Change my picture"><Avatar name={m.name} size={96} id={m.id} /></PictureButton></div>
       <div className="pad edit"><small>Your name</small><input aria-label="Your name" maxLength={40} value={name} onChange={(e) => setName(e.target.value)} onBlur={save} onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); }} /></div>
       {m.role === "admin" && <><h2>Family</h2><button className="row slim" onClick={() => go({ name: "members" })}><Icon path={mdiAccountGroup} /><b>Members</b></button></>}
       <h2>Notifications</h2>
@@ -105,19 +107,19 @@ export function Starred() {
 
 /** Admin: who may come in, and to which groups. */
 export function Members() {
-  const [list, setList] = useState<Member[]>(), [mails, setMails] = useState<Record<string, string>>({}), [ask, setAsk] = useState<Member>();
+  const [list, setList] = useState<Member[]>(), [mails, setMails] = useState<Record<string, string>>({}), [ask, setAsk] = useState<Member>(), all = useStore(groupList);
   useEffect(() => onSnapshot(collection(fs, "members"), (s) => setList(s.docs.map(toMember)), () => say("Couldn't load the members")), []);
   useEffect(() => { void getDocs(collection(fs, "private")).then((s) => setMails(Object.fromEntries(s.docs.map((d) => [d.id, d.get("email")])))).catch(() => {}); }, [list?.length]);
   const change = (m: Member, data: object) => updateDoc(memberRef(m.id), data).catch(() => say("Couldn't save"));
   const person = (m: Member) => (
     <div key={m.id} className="person">
-      <div className="row"><Avatar name={m.name} size={42} color={colorOf(m.id)} /><span className="row-text"><b>{m.name}{m.id === uid() ? " (you)" : ""}{m.role === "admin" ? " · Admin" : ""}</b><small>{mails[m.id]}</small></span></div>
+      <div className="row"><Avatar name={m.name} size={42} id={m.id} /><span className="row-text"><b>{m.name}{m.id === uid() ? " (you)" : ""}{m.role === "admin" ? " · Admin" : ""}</b><small>{mails[m.id]}</small></span></div>
       {m.status !== "approved" ? (
-        <div className="chips"><button className="on" onClick={() => change(m, { status: "approved", groups: GROUPS.map((g) => g.id), approvedAt: serverTimestamp() })}>Approve</button>{m.status === "waiting" && <button onClick={() => change(m, { status: "blocked" })}>Decline</button>}</div>
+        <div className="chips"><button className="on" onClick={() => change(m, { status: "approved", groups: all.map((g) => g.id), approvedAt: serverTimestamp() })}>Approve</button>{m.status === "waiting" && <button onClick={() => change(m, { status: "blocked" })}>Decline</button>}</div>
       ) : (
         <>
           <small>Groups</small>
-          <div className="chips">{GROUPS.map((g) => { const on = m.groups.includes(g.id); return <button key={g.id} className={on ? "on" : ""} aria-pressed={on} onClick={() => change(m, { groups: on ? m.groups.filter((x) => x !== g.id) : [...m.groups, g.id] })}>{g.name}</button>; })}</div>
+          <div className="chips">{all.map((g) => { const on = m.groups.includes(g.id); return <button key={g.id} className={on ? "on" : ""} aria-pressed={on} onClick={() => change(m, { groups: on ? m.groups.filter((x) => x !== g.id) : [...m.groups, g.id] })}>{g.name}</button>; })}</div>
           {m.id !== uid() && <div className="chips"><button onClick={() => change(m, { role: m.role === "admin" ? "member" : "admin" })}>{m.role === "admin" ? "Remove as admin" : "Make admin"}</button><button className="danger" onClick={() => setAsk(m)}>Remove</button></div>}
         </>
       )}
@@ -138,16 +140,49 @@ export function Members() {
   );
 }
 
+const NameField = ({ value, set, problem }: { value: string; set: (v: string) => void; problem?: string }) => (
+  <div className="edit"><small>Group name</small><input aria-label="Group name" maxLength={40} value={value} onChange={(e) => set(e.target.value)} />{problem && <small className="problem" role="alert">{problem}</small>}</div>
+);
+
+/** Admin: a name, and who is in it. */
+export function NewGroup() {
+  const [name, setName] = useState(""), [list, setList] = useState<Member[]>(), [people, setPeople] = useState<string[]>([]), [wait, setWait] = useState(false), problem = badName(name);
+  useEffect(() => { void getDocs(query(collection(fs, "members"), where("status", "==", "approved"))).then((s) => setList(s.docs.map(toMember).filter((m) => m.id !== uid()).sort((a, b) => a.name.localeCompare(b.name)))).catch(() => { setList([]); say("Couldn't load the members"); }); }, []);
+  const create = async () => {
+    setWait(true);
+    const id = await createGroup(name, people);
+    setWait(false);
+    if (id) { say("Group created"); go({ name: "chat", id }, true); }
+  };
+  return (
+    <Page title="New group">
+      <div className="pad"><NameField value={name} set={setName} problem={problem} /></div>
+      <h2>Who is in it, besides you</h2>
+      {!list ? <div className="center"><Spinner /></div> : !list.length && <p className="note">Nobody else is in the family yet. You can add people later in Settings, under Members.</p>}
+      {list?.map((m) => <label key={m.id} className="row"><Avatar name={m.name} size={42} id={m.id} /><span className="row-text"><b>{m.name}</b></span><input type="checkbox" aria-label={m.name} checked={people.includes(m.id)} onChange={(e) => setPeople(e.target.checked ? [...people, m.id] : people.filter((x) => x !== m.id))} /></label>)}
+      <div className="pad"><button className="primary" disabled={!name.trim() || !!problem || wait} onClick={() => void create()}>{wait ? "Creating…" : "Create group"}</button></div>
+    </Page>
+  );
+}
+
 export function Info({ id }: { id: string }) {
-  const g = groupOf(id)!, muted = useStore(mine).muted.includes(id);
-  const [list, setList] = useState<Member[]>();
+  const g = groupOf(id)!, muted = useStore(mine).muted.includes(id), admin = useStore(me)?.role === "admin", old = useStore(pictures);
+  const [list, setList] = useState<Member[]>(), [ask, setAsk] = useState<"rename" | "delete">(), [text, setText] = useState("");
   useEffect(() => { void getDocs(query(collection(fs, "members"), where("status", "==", "approved"))).then((s) => setList(s.docs.map(toMember).filter((m) => m.groups.includes(id)))).catch(() => setList([])); }, [id]);
+  const start = (what: typeof ask) => { setText(what === "rename" ? g.name : ""); setAsk(what); }, problem = ask === "rename" ? badName(text, id) : undefined;
+  const remove = async () => { if (await deleteGroup(id)) { say("Group deleted"); go({ name: "list" }, true); } };
   return (
     <Page title="Group info" className="info">
-      <div className="info-top"><GroupAvatar id={id} size={96} /><h1>{g.name}</h1></div>
+      <div className="info-top">{admin ? <PictureButton has={!!(g.stored ? g.photo : onlyPicture(old[id]))} save={(url) => setGroupPicture(id, url)} label="Change the group's picture"><GroupAvatar id={id} size={96} /></PictureButton> : <GroupAvatar id={id} size={96} />}<h1>{g.name}</h1></div>
+      {admin && <button className="row slim" onClick={() => start("rename")}><Icon path={mdiPencil} /><b>Rename group</b></button>}
       <Switch label="Mute notifications" on={muted} set={(v) => mute(id, v)} />
       <h2>{list ? `${list.length} member${list.length === 1 ? "" : "s"}` : "Members"}</h2>
-      {list?.sort((a, b) => a.name.localeCompare(b.name)).map((m) => <div key={m.id} className="row"><Avatar name={m.name} size={42} color={colorOf(m.id)} /><span className="row-text"><b>{m.name}{m.id === uid() ? " (you)" : ""}</b></span>{m.role === "admin" && <small>Admin</small>}</div>)}
+      {list?.sort((a, b) => a.name.localeCompare(b.name)).map((m) => <div key={m.id} className="row"><Avatar name={m.name} size={42} id={m.id} /><span className="row-text"><b>{m.name}{m.id === uid() ? " (you)" : ""}</b></span>{m.role === "admin" && <small>Admin</small>}</div>)}
+      {admin && <button className="row slim danger" onClick={() => start("delete")}><Icon path={mdiDelete} /><b>Delete group</b></button>}
+      {ask === "rename" && <Dialog title="Rename group" onClose={() => setAsk(undefined)} actions={[{ label: "Save", disabled: !text.trim() || !!problem || text.trim() === g.name, onClick: () => void renameGroup(id, text).then((ok) => ok && say("Name saved")) }]}><NameField value={text} set={setText} problem={problem} /></Dialog>}
+      {ask === "delete" && <Dialog title={`Delete ${g.name}?`} onClose={() => setAsk(undefined)} actions={[{ label: "Delete for everyone", danger: true, disabled: text.trim().toLowerCase() !== g.name.toLowerCase(), onClick: () => void remove() }]}>
+        <p>All its messages, photos and files are deleted for everyone, starred ones too. This can't be undone.</p><p>To go ahead, type <b>{g.name}</b>:</p><NameField value={text} set={setText} />
+      </Dialog>}
     </Page>
   );
 }

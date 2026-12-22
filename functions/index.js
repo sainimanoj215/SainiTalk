@@ -1,5 +1,7 @@
 const { onDocumentCreated, onDocumentUpdated } = require("firebase-functions/v2/firestore");
 const { onObjectFinalized } = require("firebase-functions/v2/storage");
+const { onCall, HttpsError } = require("firebase-functions/v2/https");
+const { defineSecret } = require("firebase-functions/params");
 const { onSchedule } = require("firebase-functions/v2/scheduler");
 const { setGlobalOptions } = require("firebase-functions/v2");
 const { initializeApp } = require("firebase-admin/app");
@@ -14,6 +16,7 @@ initializeApp();
 const db = getFirestore();
 const bucket = () => getStorage().bucket();
 
+/** Until an admin has opened the version that writes the groups down. */
 const NAMES = { kiyansh: "Kiyansh", kunal: "Kunal", samrat: "Samrat", gurvikaa: "Gurvikaa", home: "Home" };
 
 // ---------- Storage ----------
@@ -34,11 +37,19 @@ exports.messageChanged = onDocumentUpdated("groups/{group}/messages/{id}", async
 });
 
 // ---------- Notifications ----------
+/** An admin deleted a group: clear it away now. The clean-up finishes what this didn't manage. */
+exports.groupChanged = onDocumentUpdated({ document: "groups/{group}", memory: "512MiB", timeoutSeconds: 540, maxInstances: 1 }, async (event) => {
+  if (!event.data.after.get("deleted") || event.data.before.get("deleted")) return;
+  await clean.purgeGroup(db, bucket(), event.params.group);
+  people = undefined;
+});
+
 /** People and their devices, remembered for a minute so a lively chat doesn't read them for every message. */
-let people, peopleAt = 0;
+let people, peopleAt = 0, names = {};
 async function everyone() {
   if (!people || Date.now() - peopleAt > 60_000) {
-    const [members, priv] = await Promise.all([db.collection("members").where("status", "==", "approved").get(), db.collection("private").get()]);
+    const [members, priv, groups] = await Promise.all([db.collection("members").where("status", "==", "approved").get(), db.collection("private").get(), db.collection("groups").get()]);
+    names = { ...NAMES, ...Object.fromEntries(groups.docs.map((d) => [d.id, d.get("name")])) };
     const devices = new Map(priv.docs.map((d) => [d.id, d.data()]));
     people = members.docs.map((d) => ({ uid: d.id, ...d.data(), ...{ tokens: [], muted: [] }, ...devices.get(d.id) }));
     peopleAt = Date.now();
@@ -46,18 +57,26 @@ async function everyone() {
   return people;
 }
 
+/** Nothing to change any more if it was deleted meanwhile. */
+const gone = (e) => { if (e.code !== 5) throw e; };
+/** The people of [group], and its name in `names`. A group made less than a minute ago isn't remembered yet. */
+async function inGroup(group) {
+  if (!names[group]) people = undefined;
+  return (await everyone()).filter((p) => p.groups.includes(group));
+}
 const DEAD = ["messaging/registration-token-not-registered", "messaging/invalid-registration-token"];
 /** Sends to all devices of [list] and forgets devices that are gone. */
-async function push(list, data) {
+async function push(list, data, ttl = 86400) {
+  if (process.env.FUNCTIONS_EMULATOR) return; // tests never reach Google
   const to = list.flatMap((p) => p.tokens.map((token) => ({ uid: p.uid, token })));
   for (let i = 0; i < to.length; i += 500) {
     const part = to.slice(i, i + 500);
-    const res = await getMessaging().sendEachForMulticast({ tokens: part.map((t) => t.token), data, webpush: { headers: { Urgency: "high", TTL: "86400" } } });
+    const res = await getMessaging().sendEachForMulticast({ tokens: part.map((t) => t.token), data, webpush: { headers: { Urgency: "high", TTL: String(ttl) } } });
     await Promise.all(res.responses.map(async (r, n) => {
       if (r.success) return;
       if (!DEAD.includes(r.error?.code)) return console.error("push failed", r.error?.code);
       people = undefined;
-      await db.doc(`private/${part[n].uid}`).update({ tokens: FieldValue.arrayRemove(part[n].token) });
+      await db.doc(`private/${part[n].uid}`).update({ tokens: FieldValue.arrayRemove(part[n].token) }).catch(gone);
     }));
   }
 }
@@ -67,12 +86,46 @@ const preview = (m) => ({ image: "📷 Photo", video: "🎥 Video", voice: "🎤
 exports.messageAdded = onDocumentCreated("groups/{group}/messages/{id}", async (event) => {
   const m = event.data?.data(), { group } = event.params;
   if (!m) return;
-  const list = (await everyone()).filter((p) => p.uid !== m.from && p.groups.includes(group) && !p.muted.includes(group));
-  await push(list, { type: "message", group, title: NAMES[group] || "Saini Talk", body: `${m.name}: ${preview(m)}`.slice(0, 300) });
+  const list = (await inGroup(group)).filter((p) => p.uid !== m.from && !p.muted.includes(group));
+  await push(list, { type: "message", group, title: names[group] || "Saini Talk", body: `${m.name}: ${preview(m)}`.slice(0, 300) });
 });
 
 exports.memberAdded = onDocumentCreated("members/{uid}", async (event) => {
   await clean.setUp(db);
   const admins = (await everyone()).filter((p) => p.role === "admin");
   await push(admins, { type: "join", title: "Saini Talk", body: `${event.data.get("name")} asks to join`.slice(0, 300) });
+});
+
+// ---------- Calls ----------
+const kind = (c) => (c.video ? "video call" : "voice call");
+const called = async (c) => (await inGroup(c.group)).filter((p) => p.uid === c.to);
+
+/** Rings the phone of the person called, muted group or not. Not worth delivering later than a minute. */
+exports.callAdded = onDocumentCreated("calls/{id}", async (event) => {
+  const c = event.data?.data();
+  if (c?.siren) return push(await called(c), { type: "siren", call: event.params.id, group: c.group, title: "🚨 Siren", body: `${c.name} is sounding the siren for you · ${names[c.group]}` }, 60);
+  if (c) await push(await called(c), { type: "call", call: event.params.id, group: c.group, title: c.name, body: `Incoming ${kind(c)} · ${names[c.group]}` }, 60);
+});
+exports.callChanged = onDocumentUpdated("calls/{id}", async (event) => {
+  const was = event.data.before.data(), now = event.data.after.data();
+  // The caller has seen it by now, or its phone is off: the call is over either way.
+  if (["declined", "busy"].includes(now.state) && now.open.length) await event.data.after.ref.update({ open: [] }).catch(gone);
+  if (was.state !== "ringing" || !["ended", "busy"].includes(now.state)) return;
+  await push(await called(now), { type: "missed", call: event.params.id, group: now.group, title: now.name, body: `${now.siren ? "Sounded the siren for you" : `Missed ${kind(now)}`} · ${names[now.group]}` });
+});
+
+// Set by the owner with `firebase functions:secrets:set`; the same Cloudflare key as the owner's other app.
+const TURN_ID = defineSecret("CF_TURN_KEY_ID"), TURN_TOKEN = defineSecret("CF_TURN_API_TOKEN");
+/** Logins for Cloudflare's relay, valid a day, for calls between networks that can't reach each other directly. */
+exports.callServers = onCall({ secrets: [TURN_ID, TURN_TOKEN] }, async (req) => {
+  const who = req.auth && (await db.doc(`members/${req.auth.uid}`).get());
+  if (who?.get("status") !== "approved") throw new HttpsError("permission-denied", "Members only");
+  if (process.env.FUNCTIONS_EMULATOR) return { iceServers: [] };
+  const res = await fetch(`https://rtc.live.cloudflare.com/v1/turn/keys/${encodeURIComponent(TURN_ID.value().trim())}/credentials/generate-ice-servers`, {
+    method: "POST", headers: { Authorization: `Bearer ${TURN_TOKEN.value().trim()}`, "Content-Type": "application/json" }, body: JSON.stringify({ ttl: 86400 }),
+  });
+  if (!res.ok) { console.error("Cloudflare relay refused", res.status); throw new HttpsError("unavailable", "No relay"); }
+  // Browsers never use port 53 and wait for it in vain.
+  const list = [(await res.json()).iceServers].flat().map((s) => ({ ...s, urls: [s.urls].flat().filter((u) => !/:53(\?|$)/.test(u)) }));
+  return { iceServers: list.filter((s) => s.urls.length) };
 });

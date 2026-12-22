@@ -53,6 +53,21 @@ test("after 30 days unstarred messages and their files go; starred and younger o
   assert.ok(await get(young)); assert.equal(await files(young), 1);
 });
 
+test("a deleted group goes with everything in it, also after stopping half-way; nothing else does", async () => {
+  await db.doc("groups/trip").set({ name: "Trip", order: 9, deleted: false, photo: "p" }); await db.doc("groups/trip2").set({ name: "Trip 2", order: 10, deleted: false });
+  await db.doc("members/a").set({ groups: ["trip", "home"] }); await db.doc("members/b").set({ groups: ["trip2"] });
+  await db.doc("private/a").set({ muted: ["trip", "home"], reads: { trip: 1, home: 2 } });
+  const inTrip = [await message({ group: "trip", kb: 10, thumb: 2 }), await message({ group: "trip", kb: 10, star: true })]; await Promise.all(Array.from({ length: 120 }, () => message({ group: "trip" })));
+  const next = await message({ group: "trip2", kb: 10 }), home = await message({ kb: 10 }); await clean.recount(db, bucket);
+  await assert.rejects(clean.purgeGroup(db, bucket, "trip")); await assert.rejects(clean.purgeGroup(db, bucket, "")); await clean.deletedGroups(db, bucket); assert.ok(await get(inTrip[0], "trip"));
+  await db.doc("groups/trip").update({ deleted: true });
+  await clean.deletedGroups(db, bucket);
+  assert.equal((await db.collection("groups/trip/messages").get()).size, 0); for (const m of inTrip) assert.equal(await files(m, "trip"), 0);
+  assert.deepEqual((await db.doc("members/a").get()).data().groups, ["home"]); assert.deepEqual((await db.doc("private/a").get()).data(), { muted: ["home"], reads: { home: 2 } });
+  assert.deepEqual((await db.doc("members/b").get()).data().groups, ["trip2"]); assert.ok(await get(next, "trip2")); assert.equal(await files(next, "trip2"), 1); assert.ok(await get(home)); assert.equal(await files(home), 1);
+  assert.equal((await usage()).bytes, 20 * KB); assert.equal((await db.doc("groups/trip").get()).get("purged"), true);
+});
+
 test("more old messages than one page are all removed", async () => {
   await Promise.all(Array.from({ length: 230 }, () => message({ days: 40 })));
   await message({ days: 1 });
@@ -138,4 +153,10 @@ test("the whole job", async () => {
   assert.equal(await get(old), undefined);
   assert.deepEqual([await files(oldest), await files(star), await files(fresh)], [0, 1, 1]);
   assert.equal((await usage()).bytes, await stored());
+});
+
+test("calls are gone after a day", async () => {
+  await Promise.all([["old", 2], ["new", 0.5]].map(([id, days]) => db.doc("calls/" + id).set({ ts: Timestamp.fromMillis(now - days * DAY) })));
+  await clean.cleanUp(db, bucket, now, small);
+  assert.deepEqual((await db.collection("calls").get()).docs.map((d) => d.id), ["new"]);
 });

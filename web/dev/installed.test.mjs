@@ -74,3 +74,54 @@ test("notifications: shown for another group, not for the open one; a tap opens 
   await p.evaluate(async () => { await (await caches.open("opened")).put("/chat", new Response("kunal")); });
   await p.reload(); await p.getByRole("button", { name: /Kunal, group info/ }).waitFor();
 });
+
+test("a call rings again until it is over, but not while the app is on screen; then it shows as missed", async () => {
+  const other = await ctx.newPage(), cdp = await ctx.newCDPSession(p);
+  let reg; cdp.on("ServiceWorker.workerRegistrationUpdated", (e) => { reg = e.registrations[0]?.registrationId ?? reg; });
+  await cdp.send("ServiceWorker.enable"); await until(async () => reg !== undefined, "registration");
+  const push = (type, body) => cdp.send("ServiceWorker.deliverPushMessage", { origin: `http://localhost:${PORT}`, registrationId: reg, data: JSON.stringify({ data: { type, call: "x1", group: "home", title: "Xi", body } }) });
+  const file = `http://localhost:${PORT}/logo-192.png`; await other.goto(file); // the same site, but not the app
+  const shown = () => p.evaluate(async () => (await (await navigator.serviceWorker.getRegistration()).getNotifications({ tag: "call-x1" })).map((n) => [n.body, n.requireInteraction, n.timestamp]));
+  await push("call", "Incoming voice call"); await p.waitForTimeout(800); assert.deepEqual(await shown(), []);
+  await other.close(); await p.goto("about:blank"); await push("call", "Incoming voice call"); await p.waitForTimeout(500); await p.goto(`http://localhost:${PORT}/`);
+  await until(async () => (await shown())[0]?.[1] === true, "rings"); const [[, , first]] = await shown();
+  await until(async () => (await shown())[0]?.[2] > first, "rings again"); assert.equal((await shown()).length, 1);
+  await push("missed", "Missed voice call"); await until(async () => (await shown())[0]?.[0] === "Missed voice call", "missed"); await p.waitForTimeout(6500);
+  assert.deepEqual((await shown()).map((n) => n[0]), ["Missed voice call"]);
+});
+
+test("shared from another app: the group is chosen first, then text and files arrive; cancelling sends nothing", async () => {
+  // What Android does after "Share": it posts a form to the address in the manifest.
+  const { share_target: to } = JSON.parse(await readFile(dir + "/manifest.webmanifest", "utf8"));
+  const share = async (fields, files = []) => {
+    await p.evaluate(([to, fields]) => {
+      const f = document.createElement("form"); f.action = to.action; f.method = to.method; f.enctype = to.enctype; f.id = "sharing";
+      for (const [k, v] of Object.entries(fields)) { const i = document.createElement("input"); i.type = "hidden"; i.name = k; i.value = v; f.append(i); }
+      const i = document.createElement("input"); i.type = "file"; i.multiple = true; i.name = to.params.files[0].name; f.append(i); document.body.append(f);
+    }, [to, fields]);
+    await p.locator("#sharing input[type=file]").setInputFiles(files);
+    await Promise.all([p.waitForNavigation(), p.evaluate(() => document.getElementById("sharing").submit())]);
+    await p.getByRole("heading", { name: "Send to…" }).waitFor();
+  };
+  const sent = async (g) => (await db.collection(`groups/${g}/messages`).where("from", "==", id).get()).docs.map((d) => d.data());
+  const before = (await sent("samrat")).length, kept = () => p.evaluate(() => caches.has("shared"));
+
+  await share({ text: "Look https://example.com/a", url: "https://example.com/a" }, [{ name: "one.png", mimeType: "image/png", buffer: png }, { name: "two.pdf", mimeType: "application/pdf", buffer: Buffer.from("x") }]);
+  assert.equal(await p.getByRole("button", { name: "Choose a group" }).isDisabled(), true);
+  await p.reload(); await p.getByRole("radio", { name: "Samrat" }).click(); // still there after a reload
+  if (process.env.SHOTS) await p.screenshot({ path: process.env.SHOTS + "/share.png" });
+  assert.equal((await sent("samrat")).length, before);
+  await p.getByRole("button", { name: "Send to Samrat" }).click(); await p.getByRole("button", { name: /Samrat, group info/ }).waitFor();
+  await until(async () => (await sent("samrat")).length === before + 3, "all three sent");
+  const all = await sent("samrat"); assert.deepEqual(all.map((m) => m.type).sort(), ["file", "image", "text"]);
+  assert.equal(all.find((m) => m.type === "text").text, "Look https://example.com/a"); assert.equal(all.find((m) => m.type === "file").media.name, "two.pdf");
+  assert.equal(await kept(), false);
+
+  await share({ title: "Only a title", text: "x".repeat(4500) });
+  await p.getByRole("radio", { name: "Gurvikaa" }).click(); await p.getByRole("button", { name: "Send to Gurvikaa" }).click();
+  await until(async () => (await sent("gurvikaa")).map((m) => m.text.length).sort().join() === "4000,500", "long text in two messages");
+
+  await share({ text: "Never mind" }); await p.getByRole("button", { name: "Cancel sharing" }).click();
+  await p.locator(".list .row", { hasText: "Home" }).waitFor(); await until(async () => !(await kept()), "forgotten"); await p.reload(); await p.locator(".list .row", { hasText: "Home" }).waitFor();
+  assert.equal(await p.getByText("Never mind").count(), 0);
+});

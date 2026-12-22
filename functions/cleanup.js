@@ -136,6 +136,35 @@ async function fixBucket(bucket) {
   console.log("Bucket: soft delete and versioning are now off");
 }
 
+/** Calls hold the phones' network addresses: gone after a day. */
+async function oldCalls(db, now = Date.now()) {
+  const { docs } = await db.collection("calls").where("ts", "<", Timestamp.fromMillis(now - DAY)).limit(300).get();
+  await Promise.all(docs.map((d) => d.ref.delete()));
+  return docs.length;
+}
+
+/**
+ * Clears away a group an admin deleted: first nobody is in it any more, then its files and messages go, starred ones too.
+ * Its document stays, marked, so a run that stopped half-way is finished by the next clean-up.
+ */
+async function purgeGroup(db, bucket, group) {
+  const ref = db.doc("groups/" + group);
+  if (!group || (await ref.get()).get("deleted") !== true) throw new Error("Not a deleted group");
+  const { docs } = await db.collection("members").where("groups", "array-contains", group).get();
+  await Promise.all(docs.map(async (d) => {
+    await d.ref.update({ groups: FieldValue.arrayRemove(group) });
+    await db.doc("private/" + d.id).update({ muted: FieldValue.arrayRemove(group), [`reads.${group}`]: FieldValue.delete() }).catch((e) => { if (e.code !== 5) throw e; });
+  }));
+  const [files] = await bucket.getFiles({ prefix: `media/${group}/` });
+  for (let i = 0; i < files.length; i += 50) await removeList(db, files.slice(i, i + 50));
+  await db.recursiveDelete(ref.collection("messages"));
+  await ref.update({ purged: true, photo: FieldValue.delete() });
+}
+async function deletedGroups(db, bucket) {
+  const { docs } = await db.collection("groups").where("deleted", "==", true).get();
+  for (const d of docs) if (!d.get("purged")) await purgeGroup(db, bucket, d.id);
+}
+
 /** The whole scheduled job. One step failing doesn't stop the others. */
 async function cleanUp(db, bucket, now = Date.now(), limits = LIMITS) {
   const errors = [];
@@ -143,8 +172,10 @@ async function cleanUp(db, bucket, now = Date.now(), limits = LIMITS) {
     try { return await f(); } catch (e) { console.error(`Clean-up: ${name} failed`, e); errors.push(name); }
   };
   await step("bucket settings", () => fixBucket(bucket));
+  await step("deleted groups", () => deletedGroups(db, bucket));
   const messages = await step("old messages", () => expire(db, bucket, now, limits));
   const lost = await step("files without a message", async () => orphans(db, bucket, (await bucket.getFiles())[0], now, limits));
+  await step("old calls", () => oldCalls(db, now));
   const bytes = await step("storage limit", () => trim(db, bucket, limits));
   console.log(`Clean-up: ${messages} old message(s), ${lost} lost file(s), ${bytes} bytes stored`);
   if (errors.length) throw new Error("Clean-up incomplete: " + errors.join(", "));
@@ -155,4 +186,4 @@ async function setUp(db) {
   await usage(db).create({ bytes: 0 }).catch((e) => { if (e.code !== 6) throw e; });
 }
 
-module.exports = { LIMITS, usage, folder, removeFiles, recount, trim, expire, orphans, fixBucket, cleanUp, setUp };
+module.exports = { LIMITS, usage, folder, removeFiles, recount, trim, expire, orphans, oldCalls, purgeGroup, deletedGroups, fixBucket, cleanUp, setUp };

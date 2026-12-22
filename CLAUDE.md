@@ -7,19 +7,24 @@ Ask before publishing, deploying or deleting real data. Commit and push only whe
 ## Where things are
 - `firestore.rules`, `storage.rules`: who may do what. `functions/cleanup.js`: 30 days and 4.8 GB; `functions/index.js`: triggers, push.
 - `web/src`: `session.ts` (account, groups, unread, read marks), `messageStore.ts` (local history), `outbox.ts` (sending),
-  `ChatView.tsx`, `Screens.tsx` (settings, starred, members, group info), `App.tsx` (list). `web/public/sw.js`: offline, photos, push.
+  `ChatView.tsx`, `Screens.tsx` (settings, starred, members, group info), `App.tsx` (list). `web/public/sw.js`: offline, photos, push, sharing.
+  `Share.tsx`: what Android's Share menu hands over (`share_target`; iPhones don't offer it to web apps).
+  `calls.ts`, `CallView.tsx`: calls between two people. `Camera.tsx`: photo, video, gallery (web pages can't list the phone's pictures).
 - `web/dev`: emulators, seed, tests, static server.
+
 
 ## Data
 - `members/{uid}` name, status (waiting/approved/blocked), role, groups. `private/{uid}` email, tokens, muted, reads.
 - `groups/{group}/messages/{id}` from, name, type, text, ts, updatedAt, starred, starredBy, deleted, hasMedia, media, mediaGone, reply.
-- `system/storage` bytes. Files: `media/{group}/{uid}/{message}/file.*` and `thumb.jpg`.
-- Group ids and limits are repeated: `model.ts`, `firestore.rules`, `storage.rules`, `functions/index.js`, `functions/cleanup.js`. Change all.
+- `calls/{id}` from, to, state, open, offer, answer; deleted after a day. `system/storage` bytes. `system/pictures`: small pictures of people (1 MB limit). Files: `media/{group}/{uid}/{message}/file.*` and `thumb.jpg`.
+- `groups/{id}` name, order, photo, deleted, purged: admins create, rename, delete (`web/src/groups.ts`). The first five are written by the first
+  admin's app. Deleting sets `deleted`; `purgeGroup` on the server takes everyone out, then removes files and messages. The document stays.
+- Limits are repeated: `model.ts`, `firestore.rules`, `storage.rules`, `functions/cleanup.js`. Change all.
 
 ## Rules to keep
 - Every message write sets `updatedAt`; devices listen from the newest one they have. The server's 30-day delete is not announced:
   devices keep their copy on purpose. Files removed early are announced by `mediaGone` + `updatedAt`.
-- No documents per group: list preview and unread count come from IndexedDB. No typing indicator, presence, or timed writes.
+- Nothing about messages in a group's document: list preview and unread count come from IndexedDB. No typing indicator, presence, or timed writes.
 - Read marks are the message's own time, never compared with pending server times (that once caused a write loop and a bill).
 - Never update a document this device hasn't read yet: Firestore then reports it as missing for good.
 - Only the server deletes files, through `removeFiles`, which also lowers the counter. There is no delete trigger, so nothing is
@@ -30,12 +35,18 @@ Ask before publishing, deploying or deleting real data. Commit and push only whe
 - Bucket soft delete must be off (it keeps deleted files for 7 days, counted as stored). `fixBucket` does it at each clean-up.
 - One scheduled job only: three are free per billing account, and Soulmate has one.
 
+- Calls are one-to-one only (the user's decision). Everything of a call is in its one document: a second listener opened while answering
+  sometimes got nothing. Relay logins: function `callServers`, secrets CF_TURN_KEY_ID / CF_TURN_API_TOKEN (same Cloudflare key as
+  Soulmate, set by the user; never print them). A siren is such a document with `siren: true` and no offer; a closed app can only show its notification.
+  An Android app that sounded it while closed was built and dropped: web app only (the user's decision).
+
 ## Traps
 - iOS 26: `innerHeight` shrinks with the keyboard; compare `visualViewport.height` with `documentElement.clientHeight`.
-- iPhone Home Screen: `100%` can stop short of the bottom (`style.css` uses `100vh`), and the status-bar style is remembered
-  from when the app was added. Don't go back to `black-translucent`.
+- iPhone Home Screen: heights and insets differ by iOS version and by when the icon was added (WebKit bugs 313800, 316008), and the
+  simulator doesn't show all cases. Never use `100vh` there; see `.home-screen` in `style.css` and `fit` in `main.tsx`.
+- iOS 26 blurs the page near the clock. Pages can't stop it (a pinned solid bar didn't help), so the bars keep clear of it: `--top`.
 - Icons are kept on devices: a new picture needs new file names (`dev/icons.swift`).
-- Safari has no `overflow-anchor`. On iPhone notifications need the Home Screen app and every push must show something.
+- Safari has no `overflow-anchor`. iPhones play a call notification's sound once and can't ring a closed web app. On iPhone notifications need the Home Screen app and every push must show something.
 - firebase-tools 14.0 can't run these functions in the emulator, and 15 needs Java 21: `dev/emulators.sh` uses 14.27.
 - Node here is x64 on Apple silicon: start Chrome with `dev/chrome.sh`.
 - `firebase.json` pins the database location; without it newer tools create the database in nam5.

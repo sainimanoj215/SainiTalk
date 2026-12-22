@@ -1,7 +1,7 @@
 import { Store } from "./store";
 
 export type Route =
-  | { name: "list" } | { name: "settings" } | { name: "starred" } | { name: "members" }
+  | { name: "list" } | { name: "settings" } | { name: "starred" } | { name: "members" } | { name: "new-group" }
   | { name: "chat"; id: string; at?: { id: string; ts: number } } | { name: "info"; id: string };
 
 export const route = new Store<Route>((history.state as Route | null)?.name ? history.state : { name: "list" });

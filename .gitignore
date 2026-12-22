@@ -6,3 +6,7 @@ dist-test/
 *.local
 .env.production
 .DS_Store
+
+# Signing key of the removed Android app
+android/keystore.properties
+android/*.jks

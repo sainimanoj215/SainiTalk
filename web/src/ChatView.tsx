@@ -1,21 +1,25 @@
 import { Fragment, memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
-  mdiArrowLeft, mdiCancel, mdiChevronDown, mdiClockOutline, mdiClose, mdiContentCopy, mdiDelete, mdiDownload, mdiEmoticonOutline, mdiFileDocument, mdiImageOffOutline,
+  mdiArrowLeft, mdiCamera, mdiCancel, mdiChevronDown, mdiClockOutline, mdiClose, mdiContentCopy, mdiDelete, mdiDownload, mdiEmoticonOutline, mdiFileDocument, mdiImageOffOutline,
   mdiKeyboardOutline, mdiMicrophone, mdiPaperclip, mdiPause, mdiPlay, mdiSend, mdiShare, mdiStar, mdiStarOff,
 } from "@mdi/js";
 import { arrayRemove, arrayUnion, deleteField, doc, serverTimestamp, updateDoc } from "firebase/firestore";
+import { active } from "./calls";
+import { CallBar, CallButtons } from "./CallView";
+import { Camera } from "./Camera";
 import { kvGet, kvPut } from "./db";
 import { EmojiPanel } from "./Emoji";
 import { messagesRef, uid } from "./firebase";
 import { clock, Recorder, size } from "./media";
 import * as saved from "./messageStore";
-import { expired, groupOf, hasFile, preview, safeUrl, type Message, type Reply } from "./model";
+import { groupOf } from "./groups";
+import { expired, hasFile, preview, safeUrl, type Message, type Reply } from "./model";
 import { back, go } from "./nav";
 import { discard, outgoing, retry, sendFile, sendText, typeOf } from "./outbox";
 import { flushRead, markRead, me as meStore, mine } from "./session";
 import { say, useStore } from "./store";
 import { dayHeader, dayKey, time } from "./time";
-import { colorOf, Dialog, GroupAvatar, Icon, IconButton, Menu, Spinner, useHold } from "./ui";
+import { Avatar, colorOf, Dialog, GroupAvatar, Icon, IconButton, Menu, Spinner, useHold } from "./ui";
 import { busy } from "./update";
 
 const PAGE = 50;
@@ -141,7 +145,9 @@ function Chat({ group, at }: { group: string; at?: { id: string; ts: number } })
       <header className="bar">
         <IconButton icon={mdiArrowLeft} label="Back" onClick={back} />
         <button className="head" aria-label={`${g.name}, group info`} onClick={() => go({ name: "info", id: group })}><GroupAvatar id={group} size={38} /><h1>{g.name}<small>Group info</small></h1></button>
+        <CallButtons group={group} />
       </header>
+      <CallBar />
       <div className="messages" ref={scroll} onScroll={(e) => { const y = e.currentTarget.scrollTop; near.current = y > -80; setAway(y < -400); }}>
         {!messages && <div className="center"><Spinner /></div>}
         {messages && !items.length && <p className="chip info">Say hi to everyone in {g.name} 👋</p>}
@@ -200,6 +206,7 @@ const Bubble = memo(function Bubble({ m, me, first, flash, onOpen, onHold, onJum
   const hold = useHold(() => { if (!sendingFile) onHold(m); });
   return (
     <div id={"m_" + m.id} className={"line-msg" + (own ? " mine" : "") + (flash ? " flash" : "")}>
+      {!own && (first ? <Avatar id={m.from} name={m.name} size={30} /> : <i className="no-avatar" />)}
       <div className="bubble" {...hold}>
         {!own && first && <b className="who first" style={{ color: colorOf(m.from) }}>{m.name}</b>}
         {m.deleted ? <span className="gone"><Icon path={mdiCancel} size={16} /> {own ? "You deleted this message" : "This message was deleted"}</span> : (
@@ -304,7 +311,7 @@ const mouse = matchMedia("(pointer: fine)");
 const toReply = (m: Message): Reply => ({ id: m.id, from: m.from, name: m.name, text: preview(m).slice(0, 200) });
 
 function Composer({ group, replyTo, clear }: { group: string; replyTo?: Message; clear: () => void }) {
-  const [text, setText] = useState(""), [panel, setPanel] = useState(false), [menu, setMenu] = useState<{ x: number; y: number }>(), [rec, setRec] = useState<{ ms: number }>();
+  const [text, setText] = useState(""), [panel, setPanel] = useState(false), [menu, setMenu] = useState<{ x: number; y: number }>(), [rec, setRec] = useState<{ ms: number }>(), [camera, setCamera] = useState(false);
   const box = useRef<HTMLTextAreaElement>(null), files = useRef<HTMLInputElement>(null), recorder = useRef(new Recorder());
   const reply = replyTo && toReply(replyTo);
   useEffect(() => { if (replyTo) box.current?.focus(); }, [replyTo?.id]);
@@ -327,13 +334,8 @@ function Composer({ group, replyTo, clear }: { group: string; replyTo?: Message;
     type(text.slice(0, from) + e + text.slice(to));
     requestAnimationFrame(() => b.setSelectionRange(from + e.length, from + e.length));
   };
-  const choose = (accept: string, capture?: boolean) => {
-    const f = files.current!;
-    f.accept = accept;
-    if (capture) f.setAttribute("capture", "environment"); else f.removeAttribute("capture");
-    f.click();
-  };
-  const sendFiles = (list: FileList | null | undefined) => {
+  const choose = (accept: string) => { files.current!.accept = accept; files.current!.click(); };
+  const sendFiles = (list: FileList | File[] | null | undefined) => {
     if (!list?.length) return;
     const all = [...list];
     // One after another, so they arrive in the order they were chosen.
@@ -366,6 +368,7 @@ function Composer({ group, replyTo, clear }: { group: string; replyTo?: Message;
               }}
               onPaste={(e) => { if (e.clipboardData.files.length) { e.preventDefault(); sendFiles(e.clipboardData.files); } }} />
             <IconButton icon={mdiPaperclip} label="Attach" onClick={(e) => { const r = e.currentTarget.getBoundingClientRect(); setMenu({ x: r.left - 120, y: r.top - 170 }); }} />
+            {!text.trim() && <IconButton icon={mdiCamera} label="Camera" onClick={() => (active.value ? say("You're in a call") : setCamera(true))} />}
           </div>
           {text.trim() ? <button className="send" aria-label="Send" onMouseDown={(e) => e.preventDefault()} onClick={send}><Icon path={mdiSend} /></button>
             : <button className="send" aria-label="Record voice message" onClick={record}><Icon path={mdiMicrophone} /></button>}
@@ -373,9 +376,9 @@ function Composer({ group, replyTo, clear }: { group: string; replyTo?: Message;
       )}
       {panel && !rec && <EmojiPanel onPick={insert} />}
       <input ref={files} type="file" multiple hidden onChange={(e) => { sendFiles(e.target.files); e.target.value = ""; }} />
+      {camera && <Camera onSend={sendFiles} onClose={() => setCamera(false)} />}
       {menu && <Menu at={menu} onClose={() => setMenu(undefined)} items={[
         { label: "Photos and videos", onClick: () => choose("image/*,video/*") },
-        ...(mouse.matches ? [] : [{ label: "Camera", onClick: () => choose("image/*", true) }]),
         { label: "File", onClick: () => choose("*/*") },
       ]} />}
     </footer>

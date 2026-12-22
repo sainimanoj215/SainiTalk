@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
-import { mdiAccount, mdiHome } from "@mdi/js";
-import { groupOf } from "./model";
+import { mdiAccount, mdiCamera, mdiHome } from "@mdi/js";
+import { groupList } from "./groups";
+import { onlyPicture, pictures, smallPicture } from "./pictures";
+import { say, useStore } from "./store";
 
 export const Icon = ({ path, size = 24, color = "currentColor" }: { path: string; size?: number; color?: string }) => (
   <svg viewBox="0 0 24 24" width={size} height={size} aria-hidden="true"><path d={path} fill={color} /></svg>
@@ -19,17 +21,39 @@ export function colorOf(id = "") {
   for (const ch of id) h = (Math.imul(31, h) + ch.charCodeAt(0)) | 0;
   return COLORS[Math.abs(h) % COLORS.length];
 }
-export function Avatar({ name, size, color }: { name?: string; size: number; color: string }) {
-  const letter = [...(name?.trim() ?? "")][0]?.toUpperCase();
-  return <span className="avatar" aria-hidden="true" style={{ width: size, height: size, background: color, fontSize: size * 0.45 }}>{letter ?? <Icon path={mdiAccount} size={size * 0.7} />}</span>;
+/** The person's picture, or [picture] (null: none), or else a circle with the first letter. */
+export function Avatar({ id, name, size, color = colorOf(id), icon, picture: given }: { id?: string; name?: string; size: number; color?: string; icon?: string; picture?: string | null }) {
+  const all = useStore(pictures), picture = given === undefined ? onlyPicture(id && all[id]) : given, letter = [...(name?.trim() ?? "")][0]?.toUpperCase();
+  if (picture) return <img className="avatar" src={picture} alt="" width={size} height={size} draggable={false} />;
+  return <span className="avatar" aria-hidden="true" style={{ width: size, height: size, background: color, fontSize: size * 0.45 }}>{!icon && letter ? letter : <Icon path={icon ?? mdiAccount} size={size * (icon ? 0.6 : 0.7)} />}</span>;
 }
+const FIRST_COLORS: Record<string, string | undefined> = { kiyansh: "#3b82f6", kunal: "#f97316", samrat: "#8b5cf6", gurvikaa: "#ec4899", home: "#0e9f7e" };
 export const GroupAvatar = ({ id, size }: { id: string; size: number }) => {
-  const g = groupOf(id)!;
-  return id === "home" ? <span className="avatar" aria-hidden="true" style={{ width: size, height: size, background: g.color }}><Icon path={mdiHome} size={size * 0.6} /></span>
-    : <Avatar name={g.name} size={size} color={g.color} />;
+  const g = useStore(groupList).find((x) => x.id === id), old = useStore(pictures);
+  return <Avatar id={id} name={g?.name} size={size} color={FIRST_COLORS[id]} icon={id === "home" ? mdiHome : undefined} picture={(g?.stored ? g.photo : onlyPicture(old[id])) ?? null} />;
 };
+/** Around a picture I may change. */
+export function PictureButton({ has, save, label, children }: { has: boolean; save: (url?: string) => Promise<unknown>; label: string; children: ReactNode }) {
+  const file = useRef<HTMLInputElement>(null);
+  const [menu, setMenu] = useState<{ x: number; y: number }>(), [wait, setWait] = useState(false);
+  const run = async (what: () => Promise<unknown>, done: string) => {
+    if (!navigator.onLine) return say("You're offline");
+    setWait(true);
+    try { await what(); say(done); } catch (e) { console.warn("picture", e); say("Couldn't save the picture"); }
+    setWait(false);
+  };
+  return (
+    <>
+      <button className="picture" aria-label={label} disabled={wait} onClick={(e) => { if (!has) return file.current!.click(); const r = e.currentTarget.getBoundingClientRect(); setMenu({ x: r.left - 40, y: r.bottom + 4 }); }}>
+        {children}<i>{wait ? <Spinner /> : <Icon path={mdiCamera} size={18} />}</i>
+      </button>
+      <input ref={file} type="file" accept="image/*" hidden onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ""; if (f) void run(async () => save(await smallPicture(f)), "Picture saved"); }} />
+      {menu && <Menu at={menu} onClose={() => setMenu(undefined)} items={[{ label: "Choose a picture", onClick: () => file.current!.click() }, { label: "Remove picture", danger: true, onClick: () => void run(() => save(), "Picture removed") }]} />}
+    </>
+  );
+}
 
-export interface MenuItem { label: string; onClick: () => void; danger?: boolean }
+export interface MenuItem { label: string; onClick: () => void; danger?: boolean; disabled?: boolean }
 export function Menu({ items, at, onClose }: { items: MenuItem[]; at: { x: number; y: number }; onClose: () => void }) {
   const ref = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState(at);
@@ -62,7 +86,7 @@ export function Dialog({ title, children, actions, onClose }: { title: string; c
         <h2>{title}</h2>
         {children}
         <div className="dialog-actions">
-          {actions.map((a) => <button key={a.label} className={a.danger ? "text danger" : "text"} onClick={() => { onClose(); a.onClick(); }}>{a.label}</button>)}
+          {actions.map((a) => <button key={a.label} className={a.danger ? "text danger" : "text"} disabled={a.disabled} onClick={() => { onClose(); a.onClick(); }}>{a.label}</button>)}
           <button className="text" onClick={onClose}>{actions.length ? "Cancel" : "OK"}</button>
         </div>
       </div>

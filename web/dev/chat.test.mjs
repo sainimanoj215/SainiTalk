@@ -34,8 +34,10 @@ before(async () => {
   await wipe();
   await Promise.all([
     person(run + "boss", "Boss", { role: "admin" }), person(run + "ann", "Ann"), person(run + "bob", "Bob"), person(run + "mia", "Mia"), person(run + "max", "Max"),
+    person(run + "gboss", "Gboss", { role: "admin" }), person(run + "gmia", "Gmia"), person(run + "gmax", "Gmax"),
     person(run + "pam", "Pam"), person(run + "old", "Old"), person(run + "few", "Few", { groups: ["home", "samrat"] }),
   ]);
+  await db.doc("system/pictures").set({ home: "data:image/jpeg;base64,/9j/AAAA" }); // set before groups had documents
   browser = await chromium.launch({ executablePath: new URL("chrome.sh", import.meta.url).pathname, args: ["--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream"] });
 });
 after(async () => { await browser.close(); process.exit(process.exitCode ?? 0); });
@@ -151,10 +153,29 @@ test("chat", { concurrency: 3 }, async (t) => {
       await auth.getUserByEmail(id + "@example.com");
     }),
 
+    go("an admin creates, renames and deletes a group; the others follow at once", async (open) => {
+      const [boss, mia, max] = await Promise.all([open(run + "gboss"), open(run + "gmia"), open(run + "gmax", { width: 320, height: 600 })]), row = (p, n) => p.locator(".list .row", { hasText: n }), shot = async (p, n) => { if (process.env.SHOTS) await p.screenshot({ path: `${process.env.SHOTS}/${n}.png` }); };
+      assert.equal(await mia.getByRole("button", { name: "New group" }).count(), 0);
+      await row(boss, "Home").waitFor(); await until(async () => (await db.collection("groups").where("deleted", "==", false).get()).size >= 5, "first five written down"); assert.equal((await db.doc("groups/home").get()).get("photo"), "data:image/jpeg;base64,/9j/AAAA");
+      await boss.getByRole("button", { name: "New group" }).click(); const create = boss.getByRole("button", { name: "Create group" }); assert.ok(await create.isDisabled());
+      await boss.getByLabel("Group name").fill("home"); await boss.getByText("already a group").waitFor(); assert.ok(await create.isDisabled());
+      await boss.getByLabel("Group name").fill("Cousins " + run); await boss.getByRole("checkbox", { name: "Gmia" }).check(); await shot(boss, "g-new"); await create.click();
+      await say(boss, "Welcome cousins"); await row(mia, "Cousins " + run).getByText("Welcome cousins").waitFor(); assert.equal(await row(max, "Cousins").count(), 0);
+      const id = (await db.collection("groups").where("name", "==", "Cousins " + run).get()).docs[0].id;
+      await enter(mia, "Cousins " + run); await say(mia, "Hello!"); await bubble(boss, "Hello!").waitFor(); await mia.locator("input[type=file]").first().setInputFiles({ name: "a.png", mimeType: "image/png", buffer: png }); await until(async () => (await filesOf(id, run + "gmia")) > 0, "photo sent");
+      await boss.getByRole("button", { name: /group info/ }).click(); await boss.getByRole("button", { name: "Rename group" }).click(); await boss.getByLabel("Group name").fill("Trip " + run); await boss.getByRole("button", { name: "Save" }).click();
+      await mia.getByRole("button", { name: `Trip ${run}, group info` }).click(); await mia.locator(".info .row", { hasText: "Gmia" }).waitFor(); assert.equal(await mia.getByRole("button", { name: /Rename|Delete group/ }).count(), 0); await shot(boss, "g-info");
+      await boss.getByRole("button", { name: "Delete group" }).click(); const sure = boss.getByRole("button", { name: "Delete for everyone" }); assert.ok(await sure.isDisabled()); await boss.getByLabel("Group name").fill("trip " + run); await shot(boss, "g-delete"); await sure.click();
+      for (const p of [boss, mia]) { await row(p, "Home").waitFor(); await until(async () => (await row(p, "Trip").count()) === 0, "gone from the list"); assert.equal(await row(p, "").count(), 5); }
+      await until(async () => (await db.doc("groups/" + id).get()).get("purged") === true, "cleared on the server"); assert.equal(await filesOf(id, run + "gmia"), 0); assert.equal((await db.collection(`groups/${id}/messages`).get()).size, 0);
+      await until(() => mia.evaluate((g) => new Promise((ok) => { const r = indexedDB.open("saini-talk"); r.onsuccess = () => { const c = r.result.transaction("messages").objectStore("messages").count(IDBKeyRange.bound([g], [g, []])); c.onsuccess = () => { ok(c.result === 0); r.result.close(); }; }; }), id), "gone from the device");
+      await mia.reload(); await row(mia, "Home").waitFor(); assert.equal(await row(mia, "").count(), 5);
+    }),
+
     go("an admin whose groups were mistyped in the console joins them in the app", async (open) => {
       const id = run + "chief"; await person(id, "Chief", { role: "admin" }); await db.doc("members/" + id).update({ groups: ["Home "] });
       const p = await open(id);
-      await p.getByRole("button", { name: "Join all five groups" }).click(); await p.locator(".list .row").nth(4).waitFor();
+      await p.getByRole("button", { name: "Join all groups" }).click(); await p.locator(".list .row").nth(4).waitFor();
       await p.getByRole("button", { name: "Settings" }).click(); await p.getByRole("button", { name: "Members" }).click();
       const line = p.locator(".person", { hasText: "Chief (you)" }); await line.getByRole("button", { name: "Kunal" }).click();
       await until(async () => (await db.doc("members/" + id).get()).get("groups").join() === "kiyansh,samrat,gurvikaa,home", "own group left");

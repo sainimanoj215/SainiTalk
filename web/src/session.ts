@@ -2,9 +2,10 @@ import { createUserWithEmailAndPassword, onAuthStateChanged, signInWithEmailAndP
 import { clearIndexedDbPersistence, getDoc, onSnapshot, serverTimestamp, setDoc, terminate, updateDoc, waitForPendingWrites } from "firebase/firestore";
 import { db, kvGet, kvPut, wipe } from "./db";
 import { auth, fs, memberRef, privateRef, uid } from "./firebase";
-import { GROUPS, toMember, type Member, type Message } from "./model";
+import { followGroups, groupList, knownGroups } from "./groups";
+import { toMember, type Member, type Message } from "./model";
 import * as saved from "./messageStore";
-import { startOutbox } from "./outbox";
+import { discard, outgoing, startOutbox } from "./outbox";
 import { refreshPush, stopPush } from "./push";
 import { Store } from "./store";
 
@@ -30,18 +31,21 @@ function stop() { stops.forEach((f) => f()); stops = []; }
 
 async function begin(id: string, email: string) {
   // Known from last time: open at once, also offline.
+  await knownGroups();
   const known = await kvGet<Member>("member");
   if (known?.id === id && !me.value) me.set(known);
   mine.set({ tokens: [], muted: [], reads: (await kvGet<Private["reads"]>("reads")) ?? {} });
   if (uid() !== id) return;
 
   const syncing = new Map<string, () => void>();
+  let named: (() => void) | undefined;
   const follow = (m: Member) => {
-    const now = m.status === "approved" ? GROUPS.map((g) => g.id).filter((g) => m.groups.includes(g)) : [];
-    for (const [g, end] of syncing) if (!now.includes(g as never)) { end(); syncing.delete(g); }
+    if (m.status === "approved") named ??= followGroups(() => me.value?.role === "admin");
+    const now = m.status === "approved" ? groupList.value.map((g) => g.id).filter((g) => m.groups.includes(g)) : [];
+    for (const [g, end] of syncing) if (!now.includes(g)) { end(); syncing.delete(g); }
     for (const g of now) if (!syncing.has(g)) syncing.set(g, followGroup(g, m));
   };
-  stops.push(() => syncing.forEach((f) => f()), saved.onChange((g) => void refresh(g)));
+  stops.push(() => { syncing.forEach((f) => f()); named?.(); }, groupList.subscribe(() => { if (me.value) follow(me.value); }), saved.onChange((g) => void refresh(g)));
   if (me.value) follow(me.value);
 
   stops.push(onSnapshot(memberRef(id), (s) => {
@@ -52,7 +56,7 @@ async function begin(id: string, email: string) {
     void kvPut("member", m);
     follow(m);
     // Only the server's word removes anything from this device.
-    if (!s.metadata.fromCache) for (const g of GROUPS) if (m.status !== "approved" || !m.groups.includes(g.id)) void saved.isStarted(g.id).then((y) => { if (y) void saved.dropGroup(g.id); });
+    if (!s.metadata.fromCache) void leave(m.status === "approved" ? m.groups : []);
     if (m.status === "approved") startOutbox();
   }, (e) => console.warn("member", e)));
 
@@ -67,11 +71,16 @@ async function begin(id: string, email: string) {
     // Whichever is further: this device may have read more while offline.
     for (const [g, t] of Object.entries(mine.value.reads)) reads[g] = Math.max(reads[g] ?? 0, t);
     mine.set({ tokens: d.tokens, muted: d.muted, reads });
-    for (const g of GROUPS) void refresh(g.id);
+    for (const g of groupList.value) void refresh(g.id);
     void refreshPush().catch((e) => console.warn("push", e));
   }, (e) => console.warn("private", e)));
 }
 export const noMember = new Store(false);
+/** Nothing stays here of groups I'm no longer in, or that were deleted. */
+async function leave(mine: string[]) {
+  for (const g of await saved.startedGroups()) if (!mine.includes(g)) await saved.dropGroup(g);
+  for (const m of outgoing.value) if (!mine.includes(m.group)) await discard(m.id);
+}
 
 function followGroup(g: string, m: Member): () => void {
   let ended = false, end: (() => void) | undefined;
@@ -170,6 +179,7 @@ export async function signOut() {
   await clearIndexedDbPersistence(fs).catch(() => {});
   await wipe();
   await caches.delete("media-v1").catch(() => {});
+  await caches.delete("shared").catch(() => {});
   localStorage.removeItem("emojis");
   localStorage.removeItem("pushAsked");
   history.replaceState(null, "");

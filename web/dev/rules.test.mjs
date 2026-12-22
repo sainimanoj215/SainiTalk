@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { deleteApp, initializeApp } from "firebase/app";
 import { connectAuthEmulator, getAuth, signInWithEmailAndPassword } from "firebase/auth";
 import {
-  arrayRemove, arrayUnion, collection, connectFirestoreEmulator, deleteDoc, deleteField, doc, getDoc, getDocs, getFirestore, serverTimestamp, setDoc, setLogLevel, Timestamp, updateDoc,
+  arrayRemove, arrayUnion, collection, connectFirestoreEmulator, deleteDoc, deleteField, doc, getDoc, getDocs, getFirestore, query, serverTimestamp, setDoc, setLogLevel, Timestamp, updateDoc, where,
 } from "firebase/firestore";
 import { connectStorageEmulator, deleteObject, getDownloadURL, getStorage, listAll, ref, uploadBytes } from "firebase/storage";
 import { db, message, PASSWORD, person, quota, auth as admin } from "./seed.mjs";
@@ -88,10 +88,9 @@ test("joining: nobody lets themselves in", async () => {
   await no(updateDoc(doc(apps.r_ben.fs, "members/r_ben"), { role: "admin" }));
   await no(updateDoc(doc(apps.r_admin.fs, "members/r_admin"), { role: "member" }), "the last admin");
   const boss = doc(apps.r_admin.fs, "members/r_admin"), had = (await getDoc(boss)).get("groups");
-  await no(updateDoc(boss, { status: "blocked" })); await no(updateDoc(boss, { groups: ["secret"] })); await no(updateDoc(boss, { groups: ["home"], role: "member" }));
+  await no(updateDoc(boss, { status: "blocked" })); await no(updateDoc(boss, { groups: "home" }), "not a list"); await no(updateDoc(boss, { groups: Array(61).fill("x") }), "too many"); await no(updateDoc(boss, { groups: ["home"], role: "member" }));
   await updateDoc(boss, { groups: ["home", "kunal"] }); await updateDoc(boss, { groups: had });
   await no(updateDoc(doc(apps.r_ben.fs, "members/r_ben"), { groups: ["home", "kunal", "samrat"] }), "a member's own groups");
-  await no(updateDoc(doc(apps.r_admin.fs, "members/r_new"), { groups: ["secret"] }));
   await updateDoc(doc(apps.r_admin.fs, "members/r_new"), { status: "approved", groups: ["home"], approvedAt: serverTimestamp() });
   await getDocs(collection(apps.r_new.fs, "groups/home/messages"));
   await updateDoc(mine, { name: "Newer" });
@@ -123,4 +122,47 @@ test("uploads stop before 4.9 GB and above 50 MB a file", async () => {
   const up = (size) => uploadBytes(ref(apps.r_cara.st, `media/home/r_cara/${run}q${n++}/a.bin`), new Uint8Array(size));
   await quota(4.9e9 - 1000); await no(up(1100)); await up(900);
   await quota(0); await no(up(50e6 + 1)); await up(50e6);
+});
+
+test("calls: only the two people see one, and each changes only their own part", async () => {
+  const ref = (who, id = run + "call") => doc(apps[who].fs, "calls", id), step = (k, n = 1) => ({ n, k, sdp: "v=0" });
+  const call = { from: "r_ben", to: "r_cara", name: "Ben", toName: "Cara", group: "home", video: false, state: "ringing", open: ["r_ben", "r_cara"], offer: step("a"), ts: serverTimestamp() };
+  for (const [what, bad] of Object.entries({ "as someone else": { from: "r_cara", to: "r_ben" }, "another name": { name: "Boss" }, "wrong other name": { toName: "Boss" }, "a third person": { open: ["r_ben", "r_cara", "r_admin"] }, "not in this group": { group: "kunal" }, "blocked person": { to: "r_out", toName: "Out", open: ["r_ben", "r_out"] }, myself: { to: "r_ben", toName: "Ben", open: ["r_ben", "r_ben"] }, "own time": { ts: Timestamp.now() }, "already on": { state: "on" }, more: { x: 1 } }))
+    await no(setDoc(ref("r_ben"), { ...call, ...bad }), what);
+  const { offer: _, ...siren } = { ...call, siren: true }; await setDoc(ref("r_ben", run + "siren"), siren); await no(setDoc(ref("r_ben", run + "s2"), { ...siren, siren: false }), "neither call nor siren"); await no(setDoc(ref("r_ben", run + "s3"), { ...siren, group: "kunal" }), "siren outside the group");
+  await updateDoc(ref("r_cara", run + "siren"), { state: "on" }); await updateDoc(ref("r_cara", run + "siren"), { state: "ended", open: [] });
+  await no(setDoc(ref("r_out"), { ...call, from: "r_out", name: "Out", open: ["r_out", "r_cara"] }), "blocked caller");
+  await setDoc(ref("r_ben"), call);
+  const mine = (who) => getDocs(query(collection(apps[who].fs, "calls"), where("open", "array-contains", who)));
+  assert.equal((await mine("r_cara")).size, 1); assert.equal((await mine("r_admin")).size, 0);
+  await no(getDoc(ref("r_admin")), "not called"); await no(getDocs(collection(apps.r_cara.fs, "calls")), "all calls"); await no(mine("r_out"), "blocked");
+  await no(updateDoc(ref("r_ben"), { answer: step("b") }), "answering my own call"); await no(updateDoc(ref("r_cara"), { offer: step("b", 2) }), "the other's offer"); await no(updateDoc(ref("r_admin"), { state: "ended", open: [] }), "not called");
+  await updateDoc(ref("r_cara"), { state: "on", answer: step("b") });
+  await no(updateDoc(ref("r_cara"), { answer: step("c") }), "a second device"); await no(updateDoc(ref("r_cara"), { open: ["r_cara"] }), "throwing someone out"); await no(updateDoc(ref("r_cara"), { video: true }), "the call itself"); await no(deleteDoc(ref("r_ben")), "delete");
+  await updateDoc(ref("r_ben"), { offer: step("a", 2) }); await updateDoc(ref("r_cara"), { answer: step("b", 2) });
+  await updateDoc(ref("r_cara"), { state: "ended", open: [] }); await no(updateDoc(ref("r_ben"), { state: "on" }), "over is over"); await no(updateDoc(ref("r_ben"), { open: call.open }), "opening it again");
+});
+
+test("pictures: only my own", async () => {
+  await db.doc("system/pictures").delete();
+  const ref = (who) => doc(apps[who].fs, "system/pictures"), p = "data:image/jpeg;base64,/9j/AAAA", set = (who, d) => setDoc(ref(who), d, { merge: true });
+  for (const who of ["r_wait", "r_out", "nobody"]) { await no(getDoc(ref(who)), who); await no(set(who, { [who]: p }), who); }
+  await no(set("r_ben", { r_cara: p }), "someone else's, first"); await set("r_ben", { r_ben: p }); await set("r_cara", { r_cara: p });
+  await no(set("r_ben", { r_cara: p + "x" }), "someone else's"); await no(set("r_admin", { r_ben: p + "x" }), "a member's"); await no(set("r_admin", { home: p }), "a group's is with the group");
+  for (const bad of ["https://example.com/a.jpg", "data:text/html;base64,AAAA", 5, "data:image/jpeg;base64," + "A".repeat(40000)]) await no(set("r_ben", { r_ben: bad }), String(bad).slice(0, 30));
+  await set("r_ben", { r_ben: deleteField() }); assert.deepEqual(Object.keys((await getDoc(ref("r_ben"))).data()), ["r_cara"]);
+});
+
+test("groups: only admins create, rename and delete them; deleted stays deleted", async () => {
+  const ref = (who, id = run + "g") => doc(apps[who].fs, "groups", id), good = { name: "Cousins", order: 9, deleted: false }, p = "data:image/jpeg;base64,/9j/AAAA";
+  for (const who of ["r_ben", "r_wait", "r_out", "nobody"]) await no(setDoc(ref(who), good), who);
+  for (const bad of [{ name: "" }, { name: "x".repeat(41) }, { order: "1" }, { deleted: true }, { photo: "https://x/y.jpg" }, { purged: true }]) await no(setDoc(ref("r_admin"), { ...good, ...bad }), JSON.stringify(bad).slice(0, 40));
+  await setDoc(ref("r_admin"), good); await getDocs(collection(apps.r_ben.fs, "groups")); for (const who of ["r_wait", "r_out", "nobody"]) await no(getDocs(collection(apps[who].fs, "groups")), who);
+  await updateDoc(ref("r_admin"), { name: "All cousins" }); await updateDoc(ref("r_admin"), { photo: p });
+  for (const d of [{ name: "Mine" }, { photo: p + "x" }, { deleted: true }]) await no(updateDoc(ref("r_ben"), d), "a member");
+  await no(updateDoc(ref("r_admin"), { purged: true }), "only the server says so"); await no(deleteDoc(ref("r_admin")), "the document stays");
+  // The people in it, in the same step. A member can't let himself in.
+  await no(updateDoc(doc(apps.r_cara.fs, "members/r_cara"), { groups: arrayUnion(run + "g") }), "lets himself in");
+  await updateDoc(doc(apps.r_admin.fs, "members/r_cara"), { groups: arrayUnion(run + "g") }); await setDoc(at("r_cara", "n", run + "g"), msg("r_cara", "Cara")); await no(getDoc(at("r_ben", "n", run + "g")), "not in it");
+  await updateDoc(ref("r_admin"), { deleted: true, deletedAt: serverTimestamp() }); await no(updateDoc(ref("r_admin"), { deleted: false }), "back again"); await no(updateDoc(ref("r_admin"), { name: "Again" }), "renamed later");
 });

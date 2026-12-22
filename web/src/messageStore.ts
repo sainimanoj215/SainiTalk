@@ -46,6 +46,7 @@ export async function read(group: string, count: number): Promise<Message[]> {
   return out;
 }
 export const isStarted = async (group: string) => !!(await (await db()).get("sync", group));
+export const startedGroups = async () => (await db()).getAllKeys("sync");
 /** How many messages of the gap-free part are at least as new as [ts]. */
 export const countSince = async (group: string, ts: number) => (await db()).countFromIndex("messages", "byTime", range(group, ts));
 export async function countUnread(group: string, after: number, me: string, max = 100): Promise<number> {

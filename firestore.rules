@@ -8,7 +8,8 @@ service cloud.firestore {
     function admin() { return approved() && me().role == 'admin'; }
     function inGroup(g) { return approved() && g in me().groups; }
     function changed() { return request.resource.data.diff(resource.data).affectedKeys(); }
-    function goodGroups(l) { return l is list && l.hasOnly(['kiyansh', 'kunal', 'samrat', 'gurvikaa', 'home']); }
+    function goodGroups(l) { return l is list && l.size() <= 60; }
+    function goodPicture(p) { return p is string && p.size() <= 40000 && p.matches('data:image/jpeg;base64,[A-Za-z0-9+/=]+'); }
     function goodName(n) { return n is string && n.size() >= 1 && n.size() <= 40; }
 
     match /members/{uid} {
@@ -38,12 +39,60 @@ service cloud.firestore {
         && request.resource.data.keys().hasOnly(['email', 'tokens', 'muted', 'reads'])
         && request.resource.data.email == request.auth.token.email
         && request.resource.data.tokens is list && request.resource.data.tokens.size() <= 30
-        && request.resource.data.muted is list && request.resource.data.muted.size() <= 5
-        && request.resource.data.reads is map && request.resource.data.reads.size() <= 5;
+        && request.resource.data.muted is list && request.resource.data.muted.size() <= 60
+        && request.resource.data.reads is map && request.resource.data.reads.size() <= 60;
     }
 
     // How full the storage is. Only the server writes it.
     match /system/storage { allow get: if approved(); }
+
+    // Small pictures of people, by id. Everyone sets their own.
+    match /system/pictures {
+      allow get: if approved();
+      allow create: if approved() && mine(request.resource.data.keys().toSet());
+      allow update: if approved() && mine(changed());
+      function mine(ids) {
+        let d = request.resource.data;
+        return ids.hasOnly([request.auth.uid]) && (!(request.auth.uid in d) || goodPicture(d[request.auth.uid]));
+      }
+    }
+
+    // The groups themselves (web/src/groups.ts). A deleted one stays deleted; the server clears it away.
+    match /groups/{group} {
+      allow read: if approved();
+      allow create: if admin() && request.resource.data.keys().hasOnly(['name', 'order', 'deleted', 'photo'])
+        && request.resource.data.order is number && request.resource.data.deleted == false && good(request.resource.data);
+      allow update: if admin() && resource.data.deleted == false && changed().hasOnly(['name', 'photo', 'deleted', 'deletedAt'])
+        && request.resource.data.deleted is bool && (!('deletedAt' in changed()) || request.resource.data.deletedAt == request.time)
+        && good(request.resource.data);
+      function good(d) { return goodName(d.name) && (!('photo' in d) || goodPicture(d.photo)); }
+    }
+
+    // Calls between two people of a group (web/src/calls.ts). Only those two see one.
+    match /calls/{id} {
+      function mine(d) { return request.auth.uid in [d.from, d.to]; }
+      allow read: if approved() && (request.auth.uid in resource.data.open || mine(resource.data));
+      allow create: if inGroup(request.resource.data.group) && goodCall(request.resource.data);
+      // The caller makes offers, the other one answers, from one device only. An emptied `open` ends the call for good.
+      allow update: if approved() && mine(resource.data) && resource.data.open.size() > 0
+        && changed().hasOnly(['state', 'open', 'offer', 'answer'])
+        && request.resource.data.state in ['ringing', 'on', 'declined', 'busy', 'ended']
+        && (request.resource.data.open == resource.data.open || request.resource.data.open == [])
+        && (!('offer' in changed()) || (request.auth.uid == resource.data.from && goodStep(request.resource.data.offer)))
+        && (!('answer' in changed()) || (request.auth.uid == resource.data.to && goodStep(request.resource.data.answer)
+          && (!('answer' in resource.data) || request.resource.data.answer.k == resource.data.answer.k)));
+
+      function goodStep(s) { return s.keys().hasOnly(['n', 'k', 'sdp']) && s.n is int && s.k is string && s.sdp is string && s.sdp.size() <= 60000; }
+      function goodCall(d) {
+        let other = get(/databases/$(database)/documents/members/$(d.to)).data;
+        return d.keys().hasOnly(['from', 'to', 'name', 'toName', 'group', 'video', 'state', 'open', 'offer', 'siren', 'ts'])
+          && d.from == request.auth.uid && d.to != d.from && d.name == me().name && d.toName == other.name
+          && other.status == 'approved' && d.group in other.groups
+          && d.ts == request.time && d.video is bool && d.state == 'ringing' && d.open == [d.from, d.to]
+          // A siren travels the same way, with nothing to connect.
+          && ('siren' in d ? d.siren == true && !('offer' in d) : goodStep(d.offer));
+      }
+    }
 
     match /groups/{group}/messages/{id} {
       allow read: if inGroup(group);
