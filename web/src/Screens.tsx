@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { mdiAccountGroup, mdiArrowLeft, mdiDelete, mdiLogout, mdiPencil, mdiStar } from "@mdi/js";
+import { mdiAlarmLight, mdiAccountGroup, mdiArrowLeft, mdiDelete, mdiLogout, mdiPencil, mdiStar } from "@mdi/js";
 import { collection, getDoc, getDocs, onSnapshot, query, serverTimestamp, updateDoc, where } from "firebase/firestore";
 import { kvGet, kvPut } from "./db";
 import { emulator, fs, memberRef, uid, usageRef } from "./firebase";
@@ -8,6 +8,7 @@ import { badName, createGroup, deleteGroup, groupList, groupOf, renameGroup, set
 import { KEEP_DAYS, preview, STORAGE_FREE, STORAGE_MAX, toMember, type Member, type Message } from "./model";
 import { back, go, openChat } from "./nav";
 import { onlyPicture, pictures, setMyPicture } from "./pictures";
+import { mayFillScreen, native } from "./native";
 import { pushAnswered, pushOn, pushProblem, startPush, stopPush } from "./push";
 import { me, mine, mute, signOut, unsent } from "./session";
 import { say, useStore } from "./store";
@@ -37,7 +38,7 @@ function useUsage() {
 }
 
 export function Settings() {
-  const m = useStore(me)!, t = useStore(theme), used = useUsage();
+  const m = useStore(me)!, t = useStore(theme), used = useUsage(), fills = useStore(mayFillScreen);
   const [name, setName] = useState(m.name), [push, setPush] = useState(pushOn()), [wait, setWait] = useState(false), [ask, setAsk] = useState<"plain" | "unsent">();
   const problem = pushProblem();
   const save = () => {
@@ -58,6 +59,7 @@ export function Settings() {
       {m.role === "admin" && <><h2>Family</h2><button className="row slim" onClick={() => go({ name: "members" })}><Icon path={mdiAccountGroup} /><b>Members</b></button></>}
       <h2>Notifications</h2>
       <Switch label="New messages" note={problem} on={push && !problem} disabled={wait || !!problem} set={(v) => void toggle(v)} />
+      {!fills && <button className="row slim" onClick={() => native?.askFillScreen()}><Icon path={mdiAlarmLight} /><b>Let the siren and calls open on the locked screen</b></button>}
       <h2>Appearance</h2>
       <div className="chips">{THEMES.map((x) => <button key={x} className={t === x ? "on" : ""} aria-pressed={t === x} onClick={() => applyTheme(x)}>{{ dark: "Dark", light: "Light", system: "Same as device" }[x]}</button>)}</div>
       <h2>Shared storage</h2>

@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useState } from "react";
 import { mdiClose, mdiFileDocument, mdiSend } from "@mdi/js";
 import { groupList } from "./groups";
+import { native } from "./native";
 import { openChat } from "./nav";
 import { sendFile, sendText, typeOf } from "./outbox";
 import { me } from "./session";
-import { Store, useStore } from "./store";
+import { say, Store, useStore } from "./store";
 import { GroupAvatar, Icon, IconButton } from "./ui";
 import { busy } from "./update";
 
@@ -14,6 +15,7 @@ export const shared = new Store<Shared | undefined>(undefined);
 
 /** Called at every start, so nothing is lost by signing in or reloading first. After an hour it is no longer expected. */
 export async function loadShared() {
+  if (native) await fromAndroid();
   if (!(await caches.has("shared"))) return;
   const c = await caches.open("shared"), info = await c.match("/shared/info").then((r) => r?.json()).catch(() => undefined);
   if (!info || Date.now() - info.at > 3600e3) return void caches.delete("shared");
@@ -25,6 +27,20 @@ export async function loadShared() {
   if (!info.text && !files.length) return void caches.delete("shared");
   busy.add("shared"); // no reload for an update meanwhile
   shared.set({ text: info.text, files });
+}
+/** The Android app hands over what was shared the same way as the service worker does. */
+async function fromAndroid() {
+  const what = native!.takeShared();
+  if (!what) return;
+  const { text, files } = JSON.parse(what) as { text: string; files: { name: string; type: string }[] }, names: string[] = [];
+  await caches.delete("shared");
+  const c = await caches.open("shared");
+  for (const [i, f] of files.entries()) {
+    const r = await fetch("/native-share/" + i);
+    if (r.ok) { await c.put("/shared/" + names.length, new Response(await r.blob(), { headers: { "Content-Type": f.type } })); names.push(f.name); }
+  }
+  if (names.length < files.length) say("Some files couldn't be opened");
+  await c.put("/shared/info", new Response(JSON.stringify({ at: Date.now(), text, names })));
 }
 function finish() {
   void caches.delete("shared");

@@ -9,7 +9,7 @@ import { groupList, MAX_GROUPS } from "./groups";
 import { preview } from "./model";
 import { go, openChat, route } from "./nav";
 import { followPictures } from "./pictures";
-import { pushAnswered, pushOffer, startPush } from "./push";
+import { pushAnswered, pushOffer, pushRefused, startPush } from "./push";
 import { Info, Members, NewGroup, Settings, Starred } from "./Screens";
 import { account, groups, me, mine, noMember } from "./session";
 import { ShareTo, shared } from "./Share";
@@ -97,7 +97,7 @@ function PushOffer() {
     setWait(true);
     try { await startPush(); say("Notifications are on"); done(); }
     // Refused: Settings explains it. Anything else, such as no internet: leave the offer.
-    catch (e) { console.warn(e); say("Notifications couldn't be turned on"); if (Notification.permission !== "granted") done(); else setWait(false); }
+    catch (e) { console.warn(e); say("Notifications couldn't be turned on"); if (pushRefused()) done(); else setWait(false); }
   };
   return (
     <div className="offer" role="region" aria-label="Notifications">

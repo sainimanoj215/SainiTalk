@@ -187,3 +187,4 @@ img.avatar { display: block; object-fit: cover; background: var(--field); }
 .edit .problem { display: block; color: var(--danger, #d32f2f); font-size: 13px; padding-top: 6px; } .pad .primary:disabled, .dialog .text:disabled { opacity: .45; }
 label.row { cursor: pointer; } label.row input { width: 22px; height: 22px; accent-color: var(--green); flex: none; } .dialog .edit { margin-top: 10px; }
 .pane .dialog h2 { padding: 0; margin: 0 0 10px; font-size: 19px; font-weight: 600; color: var(--text); }
+.call .round.chosen { background: #fff; color: #111; }

@@ -1,6 +1,6 @@
 const { onDocumentCreated, onDocumentUpdated } = require("firebase-functions/v2/firestore");
 const { onObjectFinalized } = require("firebase-functions/v2/storage");
-const { onCall, HttpsError } = require("firebase-functions/v2/https");
+const { onCall, onRequest, HttpsError } = require("firebase-functions/v2/https");
 const { defineSecret } = require("firebase-functions/params");
 const { onSchedule } = require("firebase-functions/v2/scheduler");
 const { setGlobalOptions } = require("firebase-functions/v2");
@@ -71,7 +71,7 @@ async function push(list, data, ttl = 86400) {
   const to = list.flatMap((p) => p.tokens.map((token) => ({ uid: p.uid, token })));
   for (let i = 0; i < to.length; i += 500) {
     const part = to.slice(i, i + 500);
-    const res = await getMessaging().sendEachForMulticast({ tokens: part.map((t) => t.token), data, webpush: { headers: { Urgency: "high", TTL: String(ttl) } } });
+    const res = await getMessaging().sendEachForMulticast({ tokens: part.map((t) => t.token), data, android: { priority: "high", ttl: ttl * 1000 }, webpush: { headers: { Urgency: "high", TTL: String(ttl) } } });
     await Promise.all(res.responses.map(async (r, n) => {
       if (r.success) return;
       if (!DEAD.includes(r.error?.code)) return console.error("push failed", r.error?.code);
@@ -112,6 +112,23 @@ exports.callChanged = onDocumentUpdated("calls/{id}", async (event) => {
   if (["declined", "busy"].includes(now.state) && now.open.length) await event.data.after.ref.update({ open: [] }).catch(gone);
   if (was.state !== "ringing" || !["ended", "busy"].includes(now.state)) return;
   await push(await called(now), { type: "missed", call: event.params.id, group: now.group, title: now.name, body: `${now.siren ? "Sounded the siren for you" : `Missed ${kind(now)}`} · ${names[now.group]}` });
+});
+
+/**
+ * From the Android app while it is closed: the siren sounds there ("on"), or is over or was stopped ("ended"). Nobody is signed in then:
+ * the phone's own notification token, which only it and its owner's account know, shows whose phone it is.
+ */
+exports.sirenState = onRequest({ invoker: "public", cors: false }, async (req, res) => {
+  const { id, token, state } = req.method === "POST" && req.body ? req.body : {};
+  if (![id, token].every((x) => typeof x === "string" && x) || !/^[A-Za-z0-9]{10,40}$/.test(id) || token.length > 4096 || !["on", "ended"].includes(state)) return void res.status(400).end();
+  const ref = db.doc(`calls/${id}`), c = (await ref.get()).data();
+  const owner = c?.siren && (await db.doc(`private/${c.to}`).get());
+  if (!owner?.get("tokens")?.includes(token)) return void res.status(403).end();
+  await db.runTransaction(async (t) => {
+    const now = (await t.get(ref)).data();
+    if (state === "on" ? now?.state === "ringing" : now?.open.length) t.update(ref, state === "on" ? { state } : { state, open: [] });
+  });
+  res.status(204).end();
 });
 
 // Set by the owner with `firebase functions:secrets:set`; the same Cloudflare key as the owner's other app.

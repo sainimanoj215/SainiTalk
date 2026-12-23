@@ -1,6 +1,8 @@
-import { collection, doc, getDocs, onSnapshot, query, serverTimestamp, setDoc, updateDoc, where, type DocumentData } from "firebase/firestore";
+import { collection, doc, getDocFromServer, getDocs, onSnapshot, query, serverTimestamp, setDoc, updateDoc, where, type DocumentData } from "firebase/firestore";
 import { app, emulator, fs, uid } from "./firebase";
+import { groupOf } from "./groups";
 import { toMember, type Member } from "./model";
+import { native, type Where } from "./native";
 import { me } from "./session";
 import { say, Store } from "./store";
 import { busy } from "./update";
@@ -14,7 +16,7 @@ import { busy } from "./update";
 type State = "ringing" | "on" | "declined" | "busy" | "ended";
 interface Step { n: number; k: string; sdp: string }
 export interface Call { id: string; from: string; to: string; name: string; toName: string; group: string; video: boolean; siren?: boolean; state: State; offer: Step; answer?: Step; ts: number }
-export interface Active { call: Omit<Call, "offer" | "answer" | "state">; phase: "ringing" | "connecting" | "on"; since: number; linked: boolean; mic: boolean; cam: boolean; front: boolean; big: boolean; local?: MediaStream; remote?: MediaStream }
+export interface Active { call: Omit<Call, "offer" | "answer" | "state">; phase: "ringing" | "connecting" | "on"; since: number; linked: boolean; mic: boolean; cam: boolean; where: Where; front: boolean; big: boolean; local?: MediaStream; remote?: MediaStream }
 
 const RING = 60_000, LOST = 40_000;
 /** The call that rings here, and the one I'm in. */
@@ -26,10 +28,21 @@ const patch = (p: Partial<Active>) => { if (active.value) active.set({ ...active
 const toCall = (id: string, d: DocumentData) => ({ ...d, id, ts: d.ts?.toMillis() ?? Date.now() }) as Call;
 const write = (id: string, data: object) => updateDoc(callRef(id), data).catch((e) => console.warn("call", e));
 
+/** Android keeps the microphone and camera on behind other apps, and the call over the lock screen. */
+let told = "", toldWay = "";
+function tell() {
+  const l = active.value?.local, s = l ? "on" : active.value || ringing.value ? "ringing" : "", video = !!l?.getVideoTracks().length;
+  if (told !== s + video) { told = s + video; native?.call(s, video); }
+  const way = s === "on" ? active.value!.where + !!active.value!.remote : ""; // again once the other one is heard
+  if (way !== toldWay) { toldWay = way; if (way) native?.speaker?.(active.value!.where); }
+}
+if (native) { active.subscribe(tell); ringing.subscribe(tell); }
+
 // ---------- Hearing about calls ----------
 let calls: Call[] = [];
 const seen = new Map<string, number>(); // when this device first heard of a call
 export function followCalls(): () => void {
+  if (native) void stillRinging();
   return onSnapshot(query(collection(fs, "calls"), where("open", "array-contains", uid())), (s) => {
     calls = s.docs.map((d) => toCall(d.id, d.data({ serverTimestamps: "estimate" })));
     for (const c of calls) if (!seen.has(c.id)) { seen.set(c.id, Date.now()); setTimeout(ring, RING); }
@@ -38,17 +51,29 @@ export function followCalls(): () => void {
     if (!s.metadata.fromCache || calls.length) follow();
   }, (e) => console.warn("calls", e));
 }
+/**
+ * Android may have opened the app over the lock screen for a call that is over by now. Asks about that very call: the list above
+ * can be empty at first although one rings.
+ */
+async function stillRinging() {
+  const id = native!.ringingNow?.();
+  if (id) try { if ((await getDocFromServer(callRef(id))).get("state") === "ringing") return; } catch (e) { return console.warn("call", e); }
+  if (!ringing.value && !active.value) native!.call("", false);
+}
+let rung = "";
 /** Which call rings here now, if any. */
 function ring() {
   const next = calls.find((c) => !c.siren && c.to === uid() && c.state === "ringing" && c.id !== active.value?.call.id && Date.now() - seen.get(c.id)! < RING - 50 && Date.now() - c.ts < 2 * RING);
   if (next && active.value) return void write(next.id, { state: "busy" });
   if (next?.id === ringing.value?.id) return;
   ringing.set(next);
-  if (next) { busy.add("ringing"); void ice(); sound("ring"); } else { busy.delete("ringing"); if (!active.value) sound(); }
+  if (rung) native?.stopRing?.(rung);
+  rung = next?.id ?? "";
+  if (next) { busy.add("ringing"); void ice(); if (native?.ring) native.ring(next.id, next.name, `Incoming ${next.video ? "video call" : "voice call"} · ${groupOf(next.group)?.name}`, next.group); else sound("ring"); } else { busy.delete("ringing"); if (!active.value) sound(); }
 }
 export function decline(c: Call) { quiet(c.id); void write(c.id, { state: "declined" }); }
 /** The phone's own notification of this call isn't needed any more. */
-const quiet = (id: string) => void navigator.serviceWorker?.getRegistration().then((r) => r?.getNotifications({ tag: "call-" + id })).then((l) => l?.forEach((n) => n.close())).catch(() => {});
+const quiet = (id: string) => { native?.clear("call-" + id); void navigator.serviceWorker?.getRegistration().then((r) => r?.getNotifications({ tag: "call-" + id })).then((l) => l?.forEach((n) => n.close())).catch(() => {}); };
 
 /** What the other one did in the call I'm in. */
 function follow() {
@@ -107,7 +132,9 @@ async function enter(call: Active["call"], phase: Active["phase"], go: (still: (
   const k = (key = crypto.randomUUID().slice(0, 8)), still = () => key === k;
   n = 0; announced = false;
   busy.add("call");
-  active.set({ call, phase, since: 0, linked: false, mic: true, cam: call.video, front: true, big: true });
+  active.set({ call, phase, since: 0, linked: false, mic: true, cam: call.video, where: call.video ? "auto" : "ear", front: true, big: true });
+  if (rung) native?.stopRing?.(rung);
+  rung = "";
   ringing.set(undefined); busy.delete("ringing"); sound();
   try {
     const local = await media(call.video);
@@ -216,6 +243,7 @@ function ice(): Promise<RTCIceServer[]> {
 
 // ---------- Buttons ----------
 export function setMic(on: boolean) { active.value?.local?.getAudioTracks().forEach((t) => { t.enabled = on; }); patch({ mic: on }); }
+export const setWhere = (where: Where) => patch({ where });
 export function setCam(on: boolean) { active.value?.local?.getVideoTracks().forEach((t) => { t.enabled = on; }); patch({ cam: on }); }
 export const setBig = (big: boolean) => patch({ big });
 export async function flip() {
@@ -254,10 +282,14 @@ function sirens() {
   if (now) { if (!calls.some((c) => c.id === now.id)) stopSiren(false); return; } // stopped on another device of mine
   const c = calls.find((x) => x.siren && x.to === uid() && !done.has(x.id) && Date.now() - x.ts < 2 * RING);
   if (!c) return;
-  done.add(c.id); quiet(c.id); busy.add("siren");
+  done.add(c.id);
+  // In the Android app the phone's alarm sounds it, unless a notification already did.
+  if (native && !native.siren(c.id, `${c.name} is sounding the siren for you · ${groupOf(c.group)?.name}`)) return;
+  quiet(c.id); busy.add("siren");
   siren.set(c);
   if (c.state === "ringing") void write(c.id, { state: "on" });
   howling = window.setTimeout(() => stopSiren(), SIREN);
+  if (native) return;
   const session = (navigator as { audioSession?: { type: string } }).audioSession;
   if (session && !active.value) session.type = "playback"; // iPhones: also with the silent switch on
   const a = (howl = new AudioContext()), tone = a.createOscillator(), wave = a.createOscillator(), depth = a.createGain(), loud = a.createGain();
@@ -273,6 +305,7 @@ export function stopSiren(tell = true) {
   const c = siren.value;
   if (!c) return;
   clearTimeout(howling);
+  native?.stopSiren(c.id);
   void howl?.close().catch(() => {}); howl = undefined;
   navigator.vibrate?.(0);
   const session = (navigator as { audioSession?: { type: string } }).audioSession;
@@ -281,6 +314,8 @@ export function stopSiren(tell = true) {
   siren.set(undefined);
   if (tell) void write(c.id, { state: "ended", open: [] });
 }
+
+if (native) (window as { onNativeSirenEnd?: (id: string) => void }).onNativeSirenEnd = (id) => { if (siren.value?.id === id) stopSiren(); };
 
 // ---------- Sound and screen ----------
 let audio: AudioContext | undefined, tune = 0;
@@ -292,6 +327,7 @@ function sound(kind?: "ring" | "wait") {
   audio ??= new AudioContext();
   const play = () => {
     void audio?.resume().catch(() => {});
+    if (kind === "ring" && native && document.hidden) return; // the notification rings
     if (kind === "ring") navigator.vibrate?.([500, 250, 500]);
     if (!audio || audio.state !== "running") return;
     const beep = (hz: number, at: number, long: number, loud: number) => {

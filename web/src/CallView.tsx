@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
-import { mdiCameraFlip, mdiChevronDown, mdiMicrophone, mdiMicrophoneOff, mdiAlarmLight, mdiPhone, mdiPhoneHangup, mdiVideo, mdiVideoOff } from "@mdi/js";
-import { active, decline, end, flip, followCalls, pickUp, ringing, sendSiren, setBig, setCam, setMic, siren, startCall, stopSiren, wakeSiren, whoToCall } from "./calls";
+import { mdiCameraFlip, mdiChevronDown, mdiMicrophone, mdiMicrophoneOff, mdiAlarmLight, mdiPhone, mdiPhoneHangup, mdiVideo, mdiVideoOff, mdiVolumeHigh } from "@mdi/js";
+import { active, decline, end, flip, followCalls, pickUp, ringing, sendSiren, setBig, setCam, setMic, setWhere, siren, startCall, stopSiren, wakeSiren, whoToCall } from "./calls";
 import { uid } from "./firebase";
+import { native } from "./native";
 import { clock } from "./media";
 import { groupOf } from "./groups";
 import { type Member } from "./model";
@@ -63,6 +64,7 @@ function Current() {
           {theirs && a.cam && seen(a.local) && <div className="call-me"><Stream stream={a.local!} mirror={a.front} /></div>}
           <div className="call-buttons">
             <button className={"round" + (a.mic ? "" : " off")} aria-label={a.mic ? "Mute" : "Unmute"} onClick={() => setMic(!a.mic)}><Icon path={a.mic ? mdiMicrophone : mdiMicrophoneOff} /></button>
+            {native?.speaker && !a.call.video && <button className={"round" + (a.where === "loud" ? " chosen" : "")} aria-label="Speaker" aria-pressed={a.where === "loud"} onClick={() => setWhere(a.where === "loud" ? "ear" : "loud")}><Icon path={mdiVolumeHigh} /></button>}
             {a.call.video && seen(a.local) && <>
               <button className={"round" + (a.cam ? "" : " off")} aria-label={a.cam ? "Camera off" : "Camera on"} onClick={() => setCam(!a.cam)}><Icon path={a.cam ? mdiVideo : mdiVideoOff} /></button>
               <button className="round" aria-label="Switch camera" disabled={!a.cam} onClick={() => void flip()}><Icon path={mdiCameraFlip} /></button>

@@ -15,6 +15,7 @@ import * as saved from "./messageStore";
 import { groupOf } from "./groups";
 import { expired, hasFile, preview, safeUrl, type Message, type Reply } from "./model";
 import { back, go } from "./nav";
+import { native } from "./native";
 import { discard, outgoing, retry, sendFile, sendText, typeOf } from "./outbox";
 import { flushRead, markRead, me as meStore, mine } from "./session";
 import { say, useStore } from "./store";
@@ -95,13 +96,14 @@ function Chat({ group, at }: { group: string; at?: { id: string; ts: number } })
     const seen = () => {
       if (document.hidden) return flushRead(group);
       if (newestIn) markRead(group, newestIn);
+      native?.chat(group);
       void navigator.serviceWorker?.ready.then((r) => r.getNotifications({ tag: group })).then((l) => l.forEach((n) => n.close())).catch(() => {});
     };
     seen();
     document.addEventListener("visibilitychange", seen);
     return () => document.removeEventListener("visibilitychange", seen);
   }, [newestIn]);
-  useEffect(() => () => flushRead(group), []);
+  useEffect(() => () => { flushRead(group); native?.chat(""); }, []);
 
   // The list starts at the bottom and stays there as messages arrive. If I scrolled up, keep my place.
   const newest = messages?.[0], last = useRef<{ id?: string; height: number }>({ height: 0 }), near = useRef(true);

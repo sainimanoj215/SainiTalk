@@ -1,5 +1,6 @@
 import { createRoot } from "react-dom/client";
 import { App } from "./App";
+import { native } from "./native";
 import { openChat, route } from "./nav";
 import { installed } from "./push";
 import { me } from "./session";
@@ -45,6 +46,13 @@ view?.addEventListener("resize", fit);
 view?.addEventListener("scroll", fit);
 
 createRoot(document.getElementById("root")!).render(<App />);
+/** The Android app was opened by a notification or by sharing something. */
+function openFromAndroid() {
+  const id = native?.takeOpen();
+  if (id && !(route.value.name === "chat" && route.value.id === id)) openChat(id);
+}
+if (native) (window as { onNativeOpen?: () => void }).onNativeOpen = () => { openFromAndroid(); void loadShared().catch((e) => console.warn("shared", e)); };
+openFromAndroid();
 void openFromNotification();
 void loadShared().catch((e) => console.warn("shared", e));
 void startServiceWorker();
